@@ -20,6 +20,11 @@ association table for TiDB compatibility. Agility and Flexibility are retained
 as inactive legacy categories so historical check-ins remain valid. The
 authenticated API and UI read the active catalog for new check-ins; inactive
 categories remain visible and editable in member history.
+For an existing database, run `db/add_member_demographics.sql` once to add
+date of birth, age, gender, and date of joining to members. The destructive
+`db/clear_member_data.sql` script clears members and their attendance/workout
+history, progress logs, and associated outreach logs; back up the database
+before running it. It does not clear the workout catalog, coaches, or settings.
 For attendance notes, apply `db/add_attendance_trainer_comment.sql` once to
 add the optional per-check-in trainer comment column.
 Attendance rows support inline check-in time edits; the shared Save All action

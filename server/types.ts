@@ -49,6 +49,8 @@ export interface MemberRecord {
   name: string;
   initials: string;
   phone: string;
+  age: number | null;
+  gender: string | null;
   status: MemberStatus;
   daysSinceLastVisit: number;
   lastAttendedLabel: string;

@@ -496,11 +496,11 @@ export function MemberDirectoryScreen({
                       </td>
 
                       <td className="py-3.5 px-3 text-sm text-[#64748B] whitespace-nowrap">
-                        Not available
+                        {member.age ?? 'Not available'}
                       </td>
 
                       <td className="py-3.5 px-3 text-sm text-[#64748B] whitespace-nowrap">
-                        Not available
+                        {member.gender || 'Not available'}
                       </td>
 
                       <td className="py-3.5 px-3">

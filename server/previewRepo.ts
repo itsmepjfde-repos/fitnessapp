@@ -818,6 +818,8 @@ export class PreviewPortalRepository implements PortalRepository {
       name: m.name,
       initials: m.initials,
       phone: m.phone,
+      age: null,
+      gender: null,
       status: computeStatusFromDays(daysSince),
       daysSinceLastVisit: daysSince,
       lastAttendedLabel: formatLastAttendedLabel(
