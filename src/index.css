@@ -97,4 +97,11 @@
     color: #0f172a !important;
     border-color: #cbd5e1 !important;
   }
+  .trainer-comment-input {
+    display: none !important;
+  }
+  .trainer-comment-print {
+    display: block !important;
+    color: #0f172a !important;
+  }
 }

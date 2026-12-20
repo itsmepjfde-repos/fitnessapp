@@ -1,13 +1,16 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import {
   AppView,
+  AnalyticsSnapshot,
   AuthSession,
   AuthStatus,
   CheckInEntry,
   Member,
   OutreachDispatchBanner,
   ToastMessage,
+  WorkoutCatalogItem,
   WorkoutKey,
+  getLastCompletedMonthLabel,
   getTodayIsoDate,
 } from '../types/portal';
 
@@ -23,6 +26,10 @@ export function usePortalStore() {
   const [selectedDate, setSelectedDate] = useState<string>(getTodayIsoDate);
   const [members, setMembers] = useState<Member[]>([]);
   const [checkIns, setCheckIns] = useState<CheckInEntry[]>([]);
+  const [workouts, setWorkouts] = useState<WorkoutCatalogItem[]>([]);
+  const [workoutCatalogError, setWorkoutCatalogError] = useState<string | null>(
+    null,
+  );
   const [queuedMemberIds, setQueuedMemberIds] = useState<string[]>([]);
   const [outreachTemplate, setOutreachTemplateState] = useState(
     DEFAULT_OUTREACH_TEMPLATE,
@@ -46,6 +53,13 @@ export function usePortalStore() {
   } | null>(null);
   const [addingMember, setAddingMember] = useState(false);
   const [resettingDemoData, setResettingDemoData] = useState(false);
+  const [analytics, setAnalytics] = useState<AnalyticsSnapshot | null>(null);
+  const [selectedAnalyticsMonth, setSelectedAnalyticsMonth] = useState(
+    getLastCompletedMonthLabel,
+  );
+  const [loadingAnalytics, setLoadingAnalytics] = useState(false);
+  const [refreshingAnalytics, setRefreshingAnalytics] = useState(false);
+  const [analyticsError, setAnalyticsError] = useState<string | null>(null);
   const [toasts, setToasts] = useState<ToastMessage[]>([]);
   const batchCheckInLock = useRef(false);
   const workoutCheckInLocks = useRef(new Set<string>());
@@ -53,6 +67,8 @@ export function usePortalStore() {
   const outreachLock = useRef(false);
   const addMemberLock = useRef(false);
   const resetDemoLock = useRef(false);
+  const analyticsRefreshLock = useRef(false);
+  const analyticsLoadSequence = useRef(0);
   const outreachTemplateSaveTimer = useRef<number | null>(null);
   const outreachTemplateSaveSequence = useRef(0);
   const outreachTemplateSaveQueue = useRef<Promise<void>>(Promise.resolve());
@@ -113,20 +129,45 @@ export function usePortalStore() {
     async (dateIso: string, seedInitialQueue = false) => {
       if (!tokenRef.current) return;
       setLoadingData(true);
+      setWorkoutCatalogError(null);
       try {
-        const [membersRes, attendanceRes, outreachRes] = await Promise.all([
-          apiFetch<{ members: Member[] }>('/api/members'),
-          apiFetch<{ sessionDate: string; checkIns: CheckInEntry[] }>(
-            `/api/attendance?date=${encodeURIComponent(dateIso)}`,
-          ),
-          apiFetch<{
-            template: string;
-            latestDispatch: OutreachDispatchBanner | null;
-          }>('/api/outreach/meta'),
-        ]);
+        const workoutCatalogPromise = apiFetch<{
+          workouts: WorkoutCatalogItem[];
+        }>('/api/workouts?includeInactive=true').then(
+          (result) => ({ workouts: result.workouts, error: null }),
+          (err: unknown) => ({
+            workouts: null,
+            error:
+              err instanceof Error ? err.message : 'Unable to load workouts.',
+          }),
+        );
+        const [membersRes, attendanceRes, outreachRes, workoutsRes] =
+          await Promise.all([
+            apiFetch<{ members: Member[] }>('/api/members'),
+            apiFetch<{ sessionDate: string; checkIns: CheckInEntry[] }>(
+              `/api/attendance?date=${encodeURIComponent(dateIso)}`,
+            ),
+            apiFetch<{
+              template: string;
+              latestDispatch: OutreachDispatchBanner | null;
+            }>('/api/outreach/meta'),
+            workoutCatalogPromise,
+          ]);
 
         setMembers(membersRes.members);
         setCheckIns(attendanceRes.checkIns);
+        if (workoutsRes.workouts) {
+          setWorkouts(workoutsRes.workouts);
+          setWorkoutCatalogError(null);
+        } else {
+          setWorkouts([]);
+          setWorkoutCatalogError(workoutsRes.error);
+          pushToast({
+            title: 'Workout categories unavailable',
+            detail: workoutsRes.error,
+            tone: 'crimson',
+          });
+        }
         setOutreachTemplateState(outreachRes.template);
         setLatestDispatch((prev) => {
           if (!outreachRes.latestDispatch) return null;
@@ -144,9 +185,11 @@ export function usePortalStore() {
           setQueuedMemberIds(defaultQueue);
         }
       } catch (err) {
+        const message =
+          err instanceof Error ? err.message : 'Unable to load studio data.';
         pushToast({
           title: 'Sync failed',
-          detail: err instanceof Error ? err.message : 'Unable to reach studio server.',
+          detail: message,
           tone: 'crimson',
         });
       } finally {
@@ -260,6 +303,8 @@ export function usePortalStore() {
     setOutreachTemplateSaveStatus('idle');
     tokenRef.current = null;
     setSession(null);
+    setWorkouts([]);
+    setWorkoutCatalogError(null);
     setQueuedMemberIds([]);
     refreshAuthStatus();
   }, [refreshAuthStatus]);
@@ -359,7 +404,13 @@ export function usePortalStore() {
                   ...m,
                   attendanceHistory: m.attendanceHistory.map((h) =>
                     h.checkInId === checkInId
-                      ? { ...h, workouts: res.checkIn.workouts }
+                      ? {
+                          ...h,
+                          workouts: res.checkIn.workouts,
+                          workoutKeys: res.checkIn.workoutKeys,
+                          trainerComment:
+                            res.checkIn.trainerComment ?? null,
+                        }
                       : h,
                   ),
                 }
@@ -388,15 +439,17 @@ export function usePortalStore() {
   const saveWorkoutTags = useCallback(
     async (
       checkInId: string,
-      workouts: Record<WorkoutKey, boolean>,
+      workoutKeys: WorkoutKey[],
+      checkInTime: string,
+      trainerComment: string,
       notify = true,
-    ): Promise<boolean> => {
+    ): Promise<{ saved: boolean; error?: string }> => {
       try {
         const res = await apiFetch<{ checkIn: CheckInEntry }>(
-          `/api/attendance/${encodeURIComponent(checkInId)}/workouts`,
+          `/api/attendance/${encodeURIComponent(checkInId)}`,
           {
             method: 'PATCH',
-            body: JSON.stringify({ workouts }),
+            body: JSON.stringify({ workoutKeys, checkInTime, trainerComment }),
           },
         );
         setCheckIns((prev) =>
@@ -405,33 +458,56 @@ export function usePortalStore() {
         setMembers((prev) =>
           prev.map((m) =>
             m.id === res.checkIn.memberId
-              ? {
-                  ...m,
-                  attendanceHistory: m.attendanceHistory.map((h) =>
-                    h.checkInId === checkInId
-                      ? { ...h, workouts: res.checkIn.workouts }
-                      : h,
-                  ),
-                }
+              ? (() => {
+                  const previousLatestVisit = m.attendanceHistory[0];
+                  const matchingHistoryEntry = m.attendanceHistory.find(
+                    (entry) => entry.checkInId === checkInId,
+                  );
+                  return {
+                    ...m,
+                    lastAttendedLabel:
+                      previousLatestVisit?.checkInId === checkInId &&
+                      matchingHistoryEntry
+                        ? m.lastAttendedLabel.replace(
+                            matchingHistoryEntry.checkInTime,
+                            res.checkIn.checkInTime,
+                          )
+                        : m.lastAttendedLabel,
+                    attendanceHistory: m.attendanceHistory.map((entry) =>
+                      entry.checkInId === checkInId
+                        ? {
+                            ...entry,
+                            checkInTime: res.checkIn.checkInTime,
+                            workouts: res.checkIn.workouts,
+                            workoutKeys: res.checkIn.workoutKeys,
+                            trainerComment:
+                              res.checkIn.trainerComment ?? null,
+                          }
+                        : entry,
+                    ),
+                  };
+                })()
               : m,
           ),
         );
         if (notify) {
           pushToast({
-            title: 'Workouts saved',
+            title: 'Attendance changes saved',
             tone: 'emerald',
           });
         }
-        return true;
+        return { saved: true };
       } catch (err) {
+        const error =
+          err instanceof Error ? err.message : 'Please try again.';
         if (notify) {
           pushToast({
-            title: 'Could not save workouts',
-            detail: err instanceof Error ? err.message : 'Please try again.',
+            title: 'Could not save attendance changes',
+            detail: error,
             tone: 'crimson',
           });
         }
-        return false;
+        return { saved: false, error };
       }
     },
     [apiFetch, pushToast],
@@ -639,6 +715,57 @@ export function usePortalStore() {
     }
   }, [apiFetch, loadWorkspaceData, pushToast]);
 
+  const loadAnalytics = useCallback(
+    async (month?: string) => {
+      if (!tokenRef.current) return;
+      const requestSequence = analyticsLoadSequence.current + 1;
+      analyticsLoadSequence.current = requestSequence;
+      setLoadingAnalytics(true);
+      setAnalyticsError(null);
+      try {
+        const query = month ? `?month=${encodeURIComponent(month)}` : '';
+        const result = await apiFetch<{ analytics: AnalyticsSnapshot }>(
+          `/api/analytics${query}`,
+        );
+        if (requestSequence !== analyticsLoadSequence.current) return;
+        setAnalytics(result.analytics);
+        setSelectedAnalyticsMonth(result.analytics.selectedMonth);
+      } catch (err) {
+        if (requestSequence !== analyticsLoadSequence.current) return;
+        const message =
+          err instanceof Error ? err.message : 'Could not load saved analytics.';
+        setAnalyticsError(message);
+      } finally {
+        if (requestSequence === analyticsLoadSequence.current) {
+          setLoadingAnalytics(false);
+        }
+      }
+    },
+    [apiFetch],
+  );
+
+  const refreshAnalytics = useCallback(async () => {
+    if (!tokenRef.current || analyticsRefreshLock.current) return;
+    analyticsRefreshLock.current = true;
+    setRefreshingAnalytics(true);
+    setAnalyticsError(null);
+    try {
+      const result = await apiFetch<{ analytics: AnalyticsSnapshot }>(
+        '/api/analytics/refresh',
+        { method: 'POST' },
+      );
+      setAnalytics(result.analytics);
+      setSelectedAnalyticsMonth(result.analytics.selectedMonth);
+    } catch (err) {
+      const message =
+        err instanceof Error ? err.message : 'Could not refresh analytics.';
+      setAnalyticsError(message);
+    } finally {
+      analyticsRefreshLock.current = false;
+      setRefreshingAnalytics(false);
+    }
+  }, [apiFetch]);
+
   return {
     authStatus,
     session,
@@ -646,6 +773,8 @@ export function usePortalStore() {
     selectedDate,
     members,
     checkIns,
+    workouts,
+    workoutCatalogError,
     queuedMemberIds,
     outreachTemplate,
     outreachTemplateSaveStatus,
@@ -659,6 +788,11 @@ export function usePortalStore() {
     sendingOutreach,
     addingMember,
     resettingDemoData,
+    analytics,
+    selectedAnalyticsMonth,
+    loadingAnalytics,
+    refreshingAnalytics,
+    analyticsError,
     toasts,
     dismissToast,
     setupCoach,
@@ -678,5 +812,7 @@ export function usePortalStore() {
     sendOutreach,
     addNewMember,
     resetDemoData,
+    loadAnalytics,
+    refreshAnalytics,
   };
 }

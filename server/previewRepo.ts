@@ -1,19 +1,26 @@
 import { hashPassword, safeEqualSecret, verifyPassword } from './auth.ts';
 import {
   AuthStatusResponse,
+  AnalyticsHourlySeries,
+  AnalyticsSnapshot,
   CheckInEntry,
   CoachAccount,
   MemberDateWorkoutEntry,
   MemberOutreachLog,
   MemberRecord,
+  MonthlyMemberStatusCounts,
   OutreachDispatchBanner,
   PortalRepository,
   WeeklyProgressPoint,
+  WorkoutCatalogItem,
   WorkoutKey,
   computeStatusFromDays,
   formatLastAttendedLabel,
   formatTimeNow,
+  getLastCompletedMonthLabel,
+  getRecentCompletedMonthLabels,
   getTodayIsoDate,
+  shiftMonthLabel,
   shiftIsoDate,
 } from './types.ts';
 
@@ -27,6 +34,7 @@ interface PreviewMemberBase {
   name: string;
   initials: string;
   phone: string;
+  createdAt?: string;
   tier?: string;
   creditsRemaining?: number;
   morningBatch?: boolean;
@@ -42,12 +50,80 @@ interface PreviewCheckIn extends CheckInEntry {
 const DEFAULT_TEMPLATE =
   "Hey [First Name]! Coach Danny noticed you missed this week at DANNY'STHENICS. Please let me know if you have any questions or concerns. We hope to see you back in the studio soon!";
 
+const PREVIEW_WORKOUTS: WorkoutCatalogItem[] = [
+  { key: 'mobility', label: 'Mobility', sortOrder: 1, isActive: true },
+  { key: 'stability', label: 'Stability', sortOrder: 2, isActive: true },
+  { key: 'speedTraining', label: 'Speed training', sortOrder: 3, isActive: true },
+  { key: 'intervalTraining', label: 'Interval training', sortOrder: 4, isActive: true },
+  { key: 'hitTraining', label: 'Hit training', sortOrder: 5, isActive: true },
+  { key: 'crossFit', label: 'Cross Fit', sortOrder: 6, isActive: true },
+  { key: 'painManagement', label: 'Pain Management', sortOrder: 7, isActive: true },
+  { key: 'core', label: 'Core', sortOrder: 8, isActive: true },
+  { key: 'weightTraining', label: 'Weight Training', sortOrder: 9, isActive: true },
+  { key: 'agility', label: 'Agility', sortOrder: 90, isActive: false },
+  { key: 'flexibility', label: 'Flexibility', sortOrder: 91, isActive: false },
+];
+
+function emptyWorkouts(): Record<WorkoutKey, boolean> {
+  return {
+    agility: false,
+    flexibility: false,
+    core: false,
+    weightTraining: false,
+  };
+}
+
+function formatTimeLabel(time: string): string {
+  const [hourValue, minute] = time.split(':').map(Number);
+  const suffix = hourValue >= 12 ? 'PM' : 'AM';
+  const hour12 = hourValue % 12 || 12;
+  return `${String(hour12).padStart(2, '0')}:${String(minute).padStart(2, '0')} ${suffix}`;
+}
+
+function completedWorkoutKeys(entry: PreviewCheckIn): WorkoutKey[] {
+  return (
+    entry.workoutKeys ??
+    Object.entries(entry.workouts)
+      .filter(([, completed]) => completed)
+      .map(([key]) => key)
+  );
+}
+
+function legacyWorkoutSelection(
+  keys: WorkoutKey[],
+): Record<WorkoutKey, boolean> {
+  const workouts = emptyWorkouts();
+  for (const key of keys) {
+    if (Object.prototype.hasOwnProperty.call(workouts, key)) {
+      workouts[key] = true;
+    }
+  }
+  return workouts;
+}
+
 function daysBetween(olderIso: string, newerIso: string): number {
   const [y1, m1, d1] = olderIso.split('-').map(Number);
   const [y2, m2, d2] = newerIso.split('-').map(Number);
   const t1 = Date.UTC(y1, m1 - 1, d1);
   const t2 = Date.UTC(y2, m2 - 1, d2);
   return Math.max(0, Math.round((t2 - t1) / 86400000));
+}
+
+function monthsBetween(startMonth: string, endMonth: string): string[] {
+  const months: string[] = [];
+  for (
+    let month = startMonth;
+    month <= endMonth;
+    month = shiftMonthLabel(month, 1)
+  ) {
+    months.push(month);
+  }
+  return months;
+}
+
+function monthEnd(month: string): string {
+  const [year, monthNumber] = month.split('-').map(Number);
+  return new Date(Date.UTC(year, monthNumber, 0)).toISOString().slice(0, 10);
 }
 
 function formatCoachName(email: string, fullName?: string): string {
@@ -625,12 +701,18 @@ export class PreviewPortalRepository implements PortalRepository {
   private coaches: PreviewCoachRecord[] = [];
   private members: PreviewMemberBase[];
   private checkIns: PreviewCheckIn[];
+  private analyticsSnapshot: AnalyticsSnapshot | null = null;
+  private analyticsHourlyByMonth = new Map<string, AnalyticsHourlySeries>();
   private outreachTemplate: string = DEFAULT_TEMPLATE;
   private latestDispatch: OutreachDispatchBanner | null;
 
   constructor() {
     const seed = createInitialData();
-    this.members = seed.members;
+    const seededMemberDate = shiftIsoDate(getTodayIsoDate(), -180);
+    this.members = seed.members.map((member) => ({
+      ...member,
+      createdAt: seededMemberDate,
+    }));
     this.checkIns = seed.checkIns;
     this.latestDispatch = seed.latestDispatch;
   }
@@ -724,8 +806,10 @@ export class PreviewPortalRepository implements PortalRepository {
       checkInId: c.id,
       sessionDate: c.sessionDate,
       checkInTime: c.checkInTime,
+      trainerComment: c.trainerComment ?? null,
       workoutClassName: c.workoutClassName,
-      workouts: { ...c.workouts },
+      workouts: legacyWorkoutSelection(completedWorkoutKeys(c)),
+      workoutKeys: completedWorkoutKeys(c),
     }));
 
     return {
@@ -753,6 +837,160 @@ export class PreviewPortalRepository implements PortalRepository {
     return this.members.map((m) => this.hydrateMember(m));
   }
 
+  async getAnalytics(selectedMonth?: string): Promise<AnalyticsSnapshot> {
+    if (!this.analyticsSnapshot) {
+      const month = selectedMonth ?? getLastCompletedMonthLabel();
+      return {
+        selectedMonth: month,
+        availableMonths: [],
+        selectedMonthHourly: {
+          month,
+          attendedDays: 0,
+          averageCheckInsByHour: Array<number>(24).fill(0),
+        },
+        sixMonthHourly: getRecentCompletedMonthLabels(6).map((label) => ({
+          month: label,
+          attendedDays: 0,
+          averageCheckInsByHour: Array<number>(24).fill(0),
+        })),
+        memberStatuses: [],
+        lastRefreshedAt: null,
+      };
+    }
+
+    const snapshot = this.analyticsSnapshot;
+    const month = selectedMonth ?? snapshot.selectedMonth;
+
+    return {
+      ...snapshot,
+      selectedMonth: month,
+      selectedMonthHourly: this.getCachedHourlySeries(month),
+      sixMonthHourly: getRecentCompletedMonthLabels(6).map(
+        (label) => this.getCachedHourlySeries(label),
+      ),
+      memberStatuses: snapshot.memberStatuses.map((status) => ({ ...status })),
+      availableMonths: [...snapshot.availableMonths],
+    };
+  }
+
+  private getCachedHourlySeries(month: string): AnalyticsHourlySeries {
+    const cached = this.analyticsHourlyByMonth.get(month);
+    if (cached) {
+      return {
+        ...cached,
+        averageCheckInsByHour: [...cached.averageCheckInsByHour],
+      };
+    }
+    return {
+      month,
+      attendedDays: 0,
+      averageCheckInsByHour: Array<number>(24).fill(0),
+    };
+  }
+
+  async refreshAnalytics(): Promise<AnalyticsSnapshot> {
+    const lastCompletedMonth = getLastCompletedMonthLabel();
+    const recordedMonths = this.checkIns
+      .map((checkIn) => checkIn.sessionDate.slice(0, 7))
+      .filter((month) => month <= lastCompletedMonth)
+      .sort();
+    const firstMonth = recordedMonths[0] ?? lastCompletedMonth;
+    const months = monthsBetween(firstMonth, lastCompletedMonth);
+    const hourlyByMonth = new Map<string, number[]>();
+    const attendedDatesByMonth = new Map<string, Set<string>>();
+
+    for (const month of months) {
+      hourlyByMonth.set(month, Array<number>(24).fill(0));
+      attendedDatesByMonth.set(month, new Set<string>());
+    }
+    for (const checkIn of this.checkIns) {
+      const month = checkIn.sessionDate.slice(0, 7);
+      const counts = hourlyByMonth.get(month);
+      const attendedDates = attendedDatesByMonth.get(month);
+      if (!counts || !attendedDates) continue;
+
+      const timeMatch = checkIn.checkInTime.match(
+        /^(\d{1,2}):\d{2}\s*(AM|PM)$/i,
+      );
+      if (!timeMatch) continue;
+      const hour12 = Number(timeMatch[1]) % 12;
+      const hour =
+        timeMatch[2].toUpperCase() === 'PM' ? hour12 + 12 : hour12;
+      counts[hour] += 1;
+      attendedDates.add(checkIn.sessionDate);
+    }
+
+    const hourlySeries = new Map<string, AnalyticsHourlySeries>();
+    for (const month of months) {
+      const attendedDays = attendedDatesByMonth.get(month)?.size ?? 0;
+      const counts = hourlyByMonth.get(month) ?? Array<number>(24).fill(0);
+      hourlySeries.set(month, {
+        month,
+        attendedDays,
+        averageCheckInsByHour: counts.map((count) =>
+          attendedDays > 0 ? count / attendedDays : 0,
+        ),
+      });
+    }
+
+    const memberStatuses: MonthlyMemberStatusCounts[] = months.map((month) => {
+      const endDate = monthEnd(month);
+      const counts: MonthlyMemberStatusCounts = {
+        month,
+        active: 0,
+        atRisk: 0,
+        inactive: 0,
+      };
+      for (const member of this.members) {
+        if (member.createdAt && member.createdAt > endDate) continue;
+        const latestVisit = this.checkIns
+          .filter(
+            (checkIn) =>
+              checkIn.memberId === member.id &&
+              checkIn.sessionDate <= endDate,
+          )
+          .reduce(
+            (latest, checkIn) =>
+              checkIn.sessionDate > latest ? checkIn.sessionDate : latest,
+            '',
+          );
+        const status = latestVisit
+          ? computeStatusFromDays(daysBetween(latestVisit, endDate))
+          : 'inactive';
+        if (status === 'active') counts.active += 1;
+        else if (status === 'at_risk') counts.atRisk += 1;
+        else counts.inactive += 1;
+      }
+      return counts;
+    });
+
+    const refreshTime = new Date().toISOString();
+    const comparisonMonths = getRecentCompletedMonthLabels(6);
+    this.analyticsHourlyByMonth = hourlySeries;
+    this.analyticsSnapshot = {
+      selectedMonth: lastCompletedMonth,
+      availableMonths: months,
+      selectedMonthHourly:
+        hourlySeries.get(lastCompletedMonth) ?? {
+          month: lastCompletedMonth,
+          attendedDays: 0,
+          averageCheckInsByHour: Array<number>(24).fill(0),
+        },
+      sixMonthHourly: comparisonMonths.map(
+        (month) =>
+          hourlySeries.get(month) ?? {
+            month,
+            attendedDays: 0,
+            averageCheckInsByHour: Array<number>(24).fill(0),
+          },
+      ),
+      memberStatuses,
+      lastRefreshedAt: refreshTime,
+    };
+
+    return this.getAnalytics(lastCompletedMonth);
+  }
+
   async getMemberHistory(memberId: string): Promise<MemberRecord | null> {
     const found = this.members.find((m) => m.id === memberId);
     return found ? this.hydrateMember(found) : null;
@@ -775,6 +1013,7 @@ export class PreviewPortalRepository implements PortalRepository {
       name: trimmed,
       initials,
       phone: input.phone.trim(),
+      createdAt: getTodayIsoDate(),
       progressSeries: [
         { weekLabel: 'W1', sessions: 2, strengthIndex: 74 },
         { weekLabel: 'W2', sessions: 3, strengthIndex: 77 },
@@ -801,6 +1040,12 @@ export class PreviewPortalRepository implements PortalRepository {
     return this.hydrateMember(found);
   }
 
+  async listWorkouts(includeInactive = false): Promise<WorkoutCatalogItem[]> {
+    return PREVIEW_WORKOUTS.filter(
+      ({ isActive }) => includeInactive || isActive,
+    ).map((workout) => ({ ...workout }));
+  }
+
   async getAttendanceByDate(sessionDate: string): Promise<CheckInEntry[]> {
     return this.checkIns
       .filter((c) => c.sessionDate === sessionDate)
@@ -809,9 +1054,11 @@ export class PreviewPortalRepository implements PortalRepository {
         memberId: c.memberId,
         sessionDate: c.sessionDate,
         checkInTime: c.checkInTime,
+        trainerComment: c.trainerComment ?? null,
         ingressGate: 'Manual',
         creditDeducted: false,
-        workouts: { ...c.workouts },
+        workouts: legacyWorkoutSelection(completedWorkoutKeys(c)),
+        workoutKeys: completedWorkoutKeys(c),
       }));
   }
 
@@ -846,12 +1093,8 @@ export class PreviewPortalRepository implements PortalRepository {
         ingressGate: 'Manual',
         workoutClassName: 'Batch Studio Session',
         creditDeducted: false,
-        workouts: {
-          agility: false,
-          flexibility: false,
-          core: false,
-          weightTraining: false,
-        },
+        workouts: emptyWorkouts(),
+        workoutKeys: [],
       });
     }
 
@@ -865,31 +1108,58 @@ export class PreviewPortalRepository implements PortalRepository {
     checkInId: string;
     workoutKey?: WorkoutKey;
     allDone?: boolean;
-    workouts?: Record<WorkoutKey, boolean>;
+    workouts?: Record<string, boolean>;
+    workoutKeys?: WorkoutKey[];
+    checkInTime?: string;
+    trainerComment?: string | null;
   }): Promise<CheckInEntry | null> {
     const entry = this.checkIns.find((c) => c.id === input.checkInId);
     if (!entry) return null;
 
-    if (input.workouts) {
-      entry.workouts = { ...input.workouts };
-    } else if (typeof input.allDone === 'boolean') {
-      entry.workouts = {
-        agility: input.allDone,
-        flexibility: input.allDone,
-        core: input.allDone,
-        weightTraining: input.allDone,
-      };
-    } else if (input.workoutKey) {
-      entry.workouts[input.workoutKey] = !entry.workouts[input.workoutKey];
+    if (input.checkInTime !== undefined) {
+      entry.checkInTime = formatTimeLabel(input.checkInTime);
     }
+    if (input.trainerComment !== undefined) {
+      entry.trainerComment = input.trainerComment;
+    }
+
+    const completedKeys = new Set(completedWorkoutKeys(entry));
+    if (input.workoutKeys) {
+      const activeKeys = (await this.listWorkouts()).map(({ key }) => key);
+      for (const key of activeKeys) completedKeys.delete(key);
+      input.workoutKeys.forEach((key) => completedKeys.add(key));
+    } else if (input.workouts) {
+      for (const [key, selected] of Object.entries(input.workouts)) {
+        if (selected) completedKeys.add(key);
+        else completedKeys.delete(key);
+      }
+    } else if (typeof input.allDone === 'boolean') {
+      if (input.allDone) {
+        for (const { key } of await this.listWorkouts()) {
+          completedKeys.add(key);
+        }
+      } else {
+        completedKeys.clear();
+      }
+    } else if (input.workoutKey) {
+      if (completedKeys.has(input.workoutKey)) {
+        completedKeys.delete(input.workoutKey);
+      } else {
+        completedKeys.add(input.workoutKey);
+      }
+    }
+    entry.workoutKeys = [...completedKeys];
+    entry.workouts = legacyWorkoutSelection(entry.workoutKeys);
 
     return {
       id: entry.id,
       memberId: entry.memberId,
       sessionDate: entry.sessionDate,
       checkInTime: entry.checkInTime,
+      trainerComment: entry.trainerComment ?? null,
       ingressGate: entry.ingressGate,
       workouts: { ...entry.workouts },
+      workoutKeys: [...entry.workoutKeys],
     };
   }
 
@@ -905,8 +1175,10 @@ export class PreviewPortalRepository implements PortalRepository {
         memberId: removed.memberId,
         sessionDate: removed.sessionDate,
         checkInTime: removed.checkInTime,
+        trainerComment: removed.trainerComment ?? null,
         ingressGate: removed.ingressGate,
-        workouts: { ...removed.workouts },
+        workouts: legacyWorkoutSelection(completedWorkoutKeys(removed)),
+        workoutKeys: completedWorkoutKeys(removed),
       },
     };
   }
@@ -971,8 +1243,14 @@ export class PreviewPortalRepository implements PortalRepository {
 
   async resetDemoData(): Promise<void> {
     const fresh = createInitialData();
-    this.members = fresh.members;
+    const seededMemberDate = shiftIsoDate(getTodayIsoDate(), -180);
+    this.members = fresh.members.map((member) => ({
+      ...member,
+      createdAt: seededMemberDate,
+    }));
     this.checkIns = fresh.checkIns;
+    this.analyticsSnapshot = null;
+    this.analyticsHourlyByMonth.clear();
     this.outreachTemplate = DEFAULT_TEMPLATE;
     this.latestDispatch = fresh.latestDispatch;
   }

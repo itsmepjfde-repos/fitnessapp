@@ -49,6 +49,7 @@ CREATE TABLE IF NOT EXISTS attendance_checkins (
   session_date DATE NOT NULL,
   checked_in_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
   ingress_gate VARCHAR(40) NOT NULL DEFAULT 'Manual',
+  trainer_comment VARCHAR(500) NULL,
   workout_class_name VARCHAR(120) NULL,
   credit_deducted TINYINT(1) NOT NULL DEFAULT 1,
   checked_in_by_coach_id BIGINT UNSIGNED NULL,
@@ -65,19 +66,49 @@ CREATE TABLE IF NOT EXISTS attendance_checkins (
     ON DELETE SET NULL
 ) ENGINE=InnoDB;
 
--- 4. Check-In Workout Tags (Member × Date × Workout Tag Completion)
+-- 4. Workout Catalog
+CREATE TABLE IF NOT EXISTS workouts (
+  workout_key VARCHAR(64) NOT NULL,
+  label VARCHAR(100) NOT NULL,
+  sort_order SMALLINT UNSIGNED NOT NULL,
+  is_active TINYINT(1) NOT NULL DEFAULT 1,
+  PRIMARY KEY (workout_key),
+  KEY idx_workouts_active_order (is_active, sort_order)
+) ENGINE=InnoDB;
+
+INSERT IGNORE INTO workouts (workout_key, label, sort_order) VALUES
+  ('mobility', 'Mobility', 1),
+  ('stability', 'Stability', 2),
+  ('speed_training', 'Speed training', 3),
+  ('interval_training', 'Interval training', 4),
+  ('hit_training', 'Hit training', 5),
+  ('cross_fit', 'Cross Fit', 6),
+  ('pain_management', 'Pain Management', 7),
+  ('core', 'Core', 8),
+  ('weight_training', 'Weight Training', 9),
+  ('agility', 'Agility', 90),
+  ('flexibility', 'Flexibility', 91);
+
+UPDATE workouts
+SET is_active = 0
+WHERE workout_key IN ('agility', 'flexibility');
+
+-- 5. Check-In Workout Tags (Member × Date × Workout Tag Completion)
 CREATE TABLE IF NOT EXISTS checkin_workouts (
   checkin_id BIGINT UNSIGNED NOT NULL,
-  workout_key ENUM('agility', 'flexibility', 'core', 'weight_training') NOT NULL,
+  workout_key VARCHAR(64) NOT NULL,
   completed_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
   PRIMARY KEY (checkin_id, workout_key),
   KEY idx_checkin_workouts_key (workout_key),
   CONSTRAINT fk_checkin_workouts_checkin
     FOREIGN KEY (checkin_id) REFERENCES attendance_checkins (id)
-    ON DELETE CASCADE
+    ON DELETE CASCADE,
+  CONSTRAINT fk_checkin_workouts_workout
+    FOREIGN KEY (workout_key) REFERENCES workouts (workout_key)
+    ON DELETE RESTRICT
 ) ENGINE=InnoDB;
 
--- 5. Member Longitudinal Progress Logs (Strength Index & Weekly Volume)
+-- 6. Member Longitudinal Progress Logs (Strength Index & Weekly Volume)
 CREATE TABLE IF NOT EXISTS member_progress_logs (
   id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT,
   member_id BIGINT UNSIGNED NOT NULL,
@@ -96,7 +127,7 @@ CREATE TABLE IF NOT EXISTS member_progress_logs (
     ON DELETE SET NULL
 ) ENGINE=InnoDB;
 
--- 6. Outreach Logs (WhatsApp / SMS Retention Dispatches)
+-- 7. Outreach Logs (WhatsApp / SMS Retention Dispatches)
 CREATE TABLE IF NOT EXISTS outreach_logs (
   id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT,
   member_id BIGINT UNSIGNED NOT NULL,
@@ -116,10 +147,34 @@ CREATE TABLE IF NOT EXISTS outreach_logs (
     ON DELETE SET NULL
 ) ENGINE=InnoDB;
 
--- 7. Studio Settings (Persisted Outreach Template & Preferences)
+-- 8. Studio Settings (Persisted Outreach Template & Preferences)
 CREATE TABLE IF NOT EXISTS studio_settings (
   setting_key VARCHAR(64) NOT NULL,
   setting_value TEXT NOT NULL,
   updated_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
   PRIMARY KEY (setting_key)
+) ENGINE=InnoDB;
+
+-- 9. Persisted Analytics Rollups (refreshed on demand)
+CREATE TABLE IF NOT EXISTS analytics_hourly_rollups (
+  month_start DATE NOT NULL,
+  hour_of_day TINYINT UNSIGNED NOT NULL,
+  checkin_count INT UNSIGNED NOT NULL DEFAULT 0,
+  attended_days SMALLINT UNSIGNED NOT NULL DEFAULT 0,
+  average_checkins DECIMAL(10, 4) NOT NULL DEFAULT 0,
+  PRIMARY KEY (month_start, hour_of_day)
+) ENGINE=InnoDB;
+
+CREATE TABLE IF NOT EXISTS analytics_member_status_rollups (
+  month_start DATE NOT NULL,
+  active_count INT UNSIGNED NOT NULL DEFAULT 0,
+  at_risk_count INT UNSIGNED NOT NULL DEFAULT 0,
+  inactive_count INT UNSIGNED NOT NULL DEFAULT 0,
+  PRIMARY KEY (month_start)
+) ENGINE=InnoDB;
+
+CREATE TABLE IF NOT EXISTS analytics_refresh_state (
+  id TINYINT UNSIGNED NOT NULL,
+  refreshed_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  PRIMARY KEY (id)
 ) ENGINE=InnoDB;

@@ -77,6 +77,17 @@ export function TopNav({
           </button>
           <button
             type="button"
+            onClick={() => onSelectView('analytics')}
+            className={`px-4 py-2 rounded text-sm font-medium transition-colors duration-150 whitespace-nowrap shrink-0 ${
+              activeView === 'analytics'
+                ? 'bg-[#E62020] text-white font-semibold'
+                : 'text-[#9AA7B8] hover:text-[#DFE2EF] hover:bg-white/[0.04]'
+            }`}
+          >
+            Analytics
+          </button>
+          <button
+            type="button"
             disabled
             title="Assessment is coming soon"
             aria-label="Assessment (coming soon)"
@@ -183,6 +194,17 @@ export function TopNav({
           }`}
         >
           Members
+        </button>
+        <button
+          type="button"
+          onClick={() => onSelectView('analytics')}
+          className={`flex-1 min-w-0 py-2 px-1 rounded text-[10px] leading-tight font-semibold transition-colors ${
+            activeView === 'analytics'
+              ? 'bg-[#E62020] text-white'
+              : 'bg-[#141925] text-[#9AA7B8]'
+          }`}
+        >
+          Analytics
         </button>
         <button
           type="button"

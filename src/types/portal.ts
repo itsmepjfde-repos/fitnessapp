@@ -1,8 +1,37 @@
 export type MemberStatus = 'active' | 'at_risk' | 'inactive';
 
-export type WorkoutKey = 'agility' | 'flexibility' | 'core' | 'weightTraining';
+export type WorkoutKey = string;
 
-export type AppView = 'attendance' | 'directory';
+export interface WorkoutCatalogItem {
+  key: WorkoutKey;
+  label: string;
+  sortOrder: number;
+  isActive: boolean;
+}
+
+export type AppView = 'attendance' | 'directory' | 'analytics';
+
+export interface AnalyticsHourlySeries {
+  month: string;
+  attendedDays: number;
+  averageCheckInsByHour: number[];
+}
+
+export interface MonthlyMemberStatusCounts {
+  month: string;
+  active: number;
+  atRisk: number;
+  inactive: number;
+}
+
+export interface AnalyticsSnapshot {
+  selectedMonth: string;
+  availableMonths: string[];
+  selectedMonthHourly: AnalyticsHourlySeries;
+  sixMonthHourly: AnalyticsHourlySeries[];
+  memberStatuses: MonthlyMemberStatusCounts[];
+  lastRefreshedAt: string | null;
+}
 
 export interface WeeklyProgressPoint {
   weekLabel: string;
@@ -21,8 +50,10 @@ export interface MemberDateWorkoutEntry {
   checkInId: string;
   sessionDate: string; // YYYY-MM-DD
   checkInTime: string;
+  trainerComment?: string | null;
   workoutClassName: string;
   workouts: Record<WorkoutKey, boolean>;
+  workoutKeys?: WorkoutKey[];
 }
 
 export interface Member {
@@ -46,8 +77,10 @@ export interface CheckInEntry {
   memberId: string;
   sessionDate: string; // YYYY-MM-DD
   checkInTime: string;
+  trainerComment?: string | null;
   ingressGate: string;
   workouts: Record<WorkoutKey, boolean>;
+  workoutKeys?: WorkoutKey[];
 }
 
 export interface OutreachDispatchBanner {
@@ -79,12 +112,17 @@ export interface ToastMessage {
   undoAction?: () => void;
 }
 
-export const WORKOUT_META: { key: WorkoutKey; label: string }[] = [
-  { key: 'agility', label: 'Agility' },
-  { key: 'flexibility', label: 'Flexibility' },
-  { key: 'core', label: 'Core' },
-  { key: 'weightTraining', label: 'Weight Training' },
-];
+export function getCompletedWorkoutKeys(entry: {
+  workouts: Record<WorkoutKey, boolean>;
+  workoutKeys?: WorkoutKey[];
+}): WorkoutKey[] {
+  return (
+    entry.workoutKeys ??
+    Object.entries(entry.workouts)
+      .filter(([, completed]) => completed)
+      .map(([key]) => key)
+  );
+}
 
 export function getTodayIsoDate(): string {
   const parts = new Intl.DateTimeFormat('en-CA', {
@@ -104,4 +142,12 @@ export function shiftIsoDate(baseIso: string, deltaDays: number): string {
   const mm = String(dt.getMonth() + 1).padStart(2, '0');
   const dd = String(dt.getDate()).padStart(2, '0');
   return `${yy}-${mm}-${dd}`;
+}
+
+export function getLastCompletedMonthLabel(todayIso = getTodayIsoDate()): string {
+  const [year, month] = todayIso.slice(0, 7).split('-').map(Number);
+  const previous = new Date(Date.UTC(year, month - 2, 1));
+  return `${previous.getUTCFullYear()}-${String(
+    previous.getUTCMonth() + 1,
+  ).padStart(2, '0')}`;
 }

@@ -18,8 +18,9 @@ import {
 import {
   CheckInEntry,
   Member,
-  WORKOUT_META,
+  WorkoutCatalogItem,
   WorkoutKey,
+  getCompletedWorkoutKeys,
   getTodayIsoDate,
   shiftIsoDate,
 } from '../types/portal';
@@ -29,6 +30,8 @@ interface BatchAttendanceScreenProps {
   selectedDate: string;
   members: Member[];
   checkIns: CheckInEntry[];
+  workouts: WorkoutCatalogItem[];
+  workoutCatalogError: string | null;
   queuedMemberIds: string[];
   loadingAttendanceDate: boolean;
   confirmingBatchCheckIn: boolean;
@@ -41,10 +44,12 @@ interface BatchAttendanceScreenProps {
   onConfirmBatchCheckIn: (checkInTime: string) => void;
   onSaveWorkouts: (
     checkInId: string,
-    workouts: Record<WorkoutKey, boolean>,
+    workoutKeys: WorkoutKey[],
+    checkInTime: string,
+    trainerComment: string,
     notify?: boolean,
-  ) => Promise<boolean>;
-  onRemoveCheckIn: (checkInId: string) => void;
+  ) => Promise<{ saved: boolean; error?: string }>;
+  onRemoveCheckIn: (checkInId: string) => Promise<void>;
 }
 
 function formatHumanDate(iso: string): string {
@@ -58,17 +63,38 @@ function formatHumanDate(iso: string): string {
   });
 }
 
-function areWorkoutTagsEqual(
-  left: Record<WorkoutKey, boolean>,
-  right: Record<WorkoutKey, boolean>,
-): boolean {
-  return WORKOUT_META.every(({ key }) => left[key] === right[key]);
+function areWorkoutTagsEqual(left: WorkoutKey[], right: WorkoutKey[]): boolean {
+  const leftKeys = new Set(left);
+  return leftKeys.size === right.length && right.every((key) => leftKeys.has(key));
+}
+
+function toTimeInputValue(checkInTime: string): string {
+  const match = checkInTime
+    .trim()
+    .match(/^(\d{1,2}):(\d{2})(?:\s*(AM|PM))?$/i);
+  if (!match) return '';
+
+  let hours = Number(match[1]);
+  const minutes = Number(match[2]);
+  const period = match[3]?.toUpperCase();
+  if (minutes > 59) return '';
+  if (period) {
+    if (hours < 1 || hours > 12) return '';
+    if (period === 'PM' && hours < 12) hours += 12;
+    if (period === 'AM' && hours === 12) hours = 0;
+  } else if (hours > 23) {
+    return '';
+  }
+
+  return `${String(hours).padStart(2, '0')}:${String(minutes).padStart(2, '0')}`;
 }
 
 export function BatchAttendanceScreen({
   selectedDate,
   members,
   checkIns,
+  workouts,
+  workoutCatalogError,
   queuedMemberIds,
   loadingAttendanceDate,
   confirmingBatchCheckIn,
@@ -83,11 +109,18 @@ export function BatchAttendanceScreen({
   onRemoveCheckIn,
 }: BatchAttendanceScreenProps) {
   const [scanQuery, setScanQuery] = useState('');
+  const [batchCheckInCollapsed, setBatchCheckInCollapsed] = useState(false);
   const [memberPickerOpen, setMemberPickerOpen] = useState(false);
   const [memberPickerQuery, setMemberPickerQuery] = useState('');
   const [memberPickerIds, setMemberPickerIds] = useState<string[]>([]);
   const [workoutDrafts, setWorkoutDrafts] = useState<
-    Record<string, Record<WorkoutKey, boolean>>
+    Record<string, WorkoutKey[]>
+  >({});
+  const [checkInTimeDrafts, setCheckInTimeDrafts] = useState<
+    Record<string, string>
+  >({});
+  const [trainerCommentDrafts, setTrainerCommentDrafts] = useState<
+    Record<string, string>
   >({});
   const [savingCheckInIds, setSavingCheckInIds] = useState<string[]>([]);
   const [bulkSaveInProgress, setBulkSaveInProgress] = useState(false);
@@ -96,9 +129,14 @@ export function BatchAttendanceScreen({
     saved: number;
     total: number;
     failedMembers: string[];
+    failureDetails: string[];
   } | null>(null);
+  const [selectedCheckInIds, setSelectedCheckInIds] = useState<string[]>([]);
+  const [deleteConfirmOpen, setDeleteConfirmOpen] = useState(false);
+  const [bulkDeleteInProgress, setBulkDeleteInProgress] = useState(false);
   const workoutSaveLocks = useRef(new Set<string>());
   const bulkSaveLock = useRef(false);
+  const selectAllCheckInsRef = useRef<HTMLInputElement>(null);
   const getIstTimeInput = () =>
     new Intl.DateTimeFormat('en-GB', {
       timeZone: 'Asia/Kolkata',
@@ -186,14 +224,34 @@ export function BatchAttendanceScreen({
       .map((entry) => {
         const member = memberMap.get(entry.memberId);
         if (!member) return null;
-        const completedAll = Object.values(entry.workouts).every(Boolean);
-        const workouts = workoutDrafts[entry.id] ?? entry.workouts;
+        const activeKeys = new Set(workouts.map(({ key }) => key));
+        const savedWorkoutKeys = getCompletedWorkoutKeys(entry).filter((key) =>
+          activeKeys.has(key),
+        );
+        const workoutKeys = workoutDrafts[entry.id] ?? savedWorkoutKeys;
+        const savedCheckInTime = toTimeInputValue(entry.checkInTime);
+        const checkInTime =
+          checkInTimeDrafts[entry.id] ?? savedCheckInTime;
+        const savedTrainerComment = entry.trainerComment ?? '';
+        const trainerComment =
+          trainerCommentDrafts[entry.id] ?? savedTrainerComment;
+        const completedAll =
+          workouts.length > 0 &&
+          workouts.every(({ key }) => workoutKeys.includes(key));
         return {
           entry,
           member,
           completedAll,
-          workouts,
-          hasUnsavedWorkouts: !areWorkoutTagsEqual(workouts, entry.workouts),
+          workoutKeys,
+          checkInTime,
+          trainerComment,
+          hasUnsavedWorkouts: !areWorkoutTagsEqual(
+            workoutKeys,
+            savedWorkoutKeys,
+          ),
+          hasUnsavedCheckInTime: checkInTime !== savedCheckInTime,
+          hasUnsavedTrainerComment:
+            trainerComment !== savedTrainerComment,
         };
       })
       .filter(
@@ -203,15 +261,71 @@ export function BatchAttendanceScreen({
           entry: CheckInEntry;
           member: Member;
           completedAll: boolean;
-          workouts: Record<WorkoutKey, boolean>;
+          workoutKeys: WorkoutKey[];
+          checkInTime: string;
+          trainerComment: string;
           hasUnsavedWorkouts: boolean;
+          hasUnsavedCheckInTime: boolean;
+          hasUnsavedTrainerComment: boolean;
         } => Boolean(item),
       );
-  }, [checkIns, memberMap, workoutDrafts]);
+  }, [
+    checkInTimeDrafts,
+    checkIns,
+    memberMap,
+    trainerCommentDrafts,
+    workoutDrafts,
+    workouts,
+  ]);
 
   const dirtyCheckIns = enrichedCheckIns.filter(
-    ({ hasUnsavedWorkouts }) => hasUnsavedWorkouts,
+    ({
+      hasUnsavedWorkouts,
+      hasUnsavedCheckInTime,
+      hasUnsavedTrainerComment,
+    }) =>
+      hasUnsavedWorkouts ||
+      hasUnsavedCheckInTime ||
+      hasUnsavedTrainerComment,
   );
+  const selectedCheckInIdSet = new Set(selectedCheckInIds);
+  const selectedCheckIns = enrichedCheckIns.filter(({ entry }) =>
+    selectedCheckInIdSet.has(entry.id),
+  );
+  const allCheckInsSelected =
+    enrichedCheckIns.length > 0 &&
+    selectedCheckIns.length === enrichedCheckIns.length;
+  const selectedCheckInsHaveUnsavedChanges = selectedCheckIns.some(
+    ({
+      hasUnsavedWorkouts,
+      hasUnsavedCheckInTime,
+      hasUnsavedTrainerComment,
+    }) =>
+      hasUnsavedWorkouts ||
+      hasUnsavedCheckInTime ||
+      hasUnsavedTrainerComment,
+  );
+
+  useEffect(() => {
+    setSelectedCheckInIds([]);
+    setDeleteConfirmOpen(false);
+  }, [selectedDate]);
+
+  useEffect(() => {
+    const availableCheckInIds = new Set(
+      enrichedCheckIns.map(({ entry }) => entry.id),
+    );
+    setSelectedCheckInIds((current) =>
+      current.filter((id) => availableCheckInIds.has(id)),
+    );
+  }, [enrichedCheckIns]);
+
+  useEffect(() => {
+    if (selectAllCheckInsRef.current) {
+      selectAllCheckInsRef.current.indeterminate =
+        selectedCheckIns.length > 0 && !allCheckInsSelected;
+    }
+  }, [allCheckInsSelected, selectedCheckIns.length]);
 
   const handleScanSubmit = (e: FormEvent) => {
     e.preventDefault();
@@ -257,10 +371,16 @@ export function BatchAttendanceScreen({
   const handleToggleWorkout = (entry: CheckInEntry, workout: WorkoutKey) => {
     setBulkSaveResult(null);
     setWorkoutDrafts((prev) => {
-      const current = prev[entry.id] ?? entry.workouts;
-      const updated = { ...current, [workout]: !current[workout] };
+      const activeKeys = new Set(workouts.map(({ key }) => key));
+      const savedKeys = getCompletedWorkoutKeys(entry).filter((key) =>
+        activeKeys.has(key),
+      );
+      const current = prev[entry.id] ?? savedKeys;
+      const updated = current.includes(workout)
+        ? current.filter((key) => key !== workout)
+        : [...current, workout];
       const next = { ...prev };
-      if (areWorkoutTagsEqual(updated, entry.workouts)) {
+      if (areWorkoutTagsEqual(updated, savedKeys)) {
         delete next[entry.id];
       } else {
         next[entry.id] = updated;
@@ -269,24 +389,74 @@ export function BatchAttendanceScreen({
     });
   };
 
+  const handleCheckInTimeChange = (entry: CheckInEntry, value: string) => {
+    if (!/^([01]\d|2[0-3]):[0-5]\d$/.test(value)) return;
+    setBulkSaveResult(null);
+    setCheckInTimeDrafts((prev) => {
+      const savedValue = toTimeInputValue(entry.checkInTime);
+      const next = { ...prev };
+      if (value === savedValue) {
+        delete next[entry.id];
+      } else {
+        next[entry.id] = value;
+      }
+      return next;
+    });
+  };
+
+  const handleTrainerCommentChange = (
+    entry: CheckInEntry,
+    value: string,
+  ) => {
+    setBulkSaveResult(null);
+    setTrainerCommentDrafts((prev) => {
+      const savedValue = entry.trainerComment ?? '';
+      const next = { ...prev };
+      if (value === savedValue) {
+        delete next[entry.id];
+      } else {
+        next[entry.id] = value;
+      }
+      return next;
+    });
+  };
+
   const handleSaveWorkouts = async (
     checkInId: string,
-    workouts: Record<WorkoutKey, boolean>,
+    workoutKeys: WorkoutKey[],
+    checkInTime: string,
+    trainerComment: string,
     notify = true,
-  ): Promise<boolean> => {
-    if (workoutSaveLocks.current.has(checkInId)) return false;
+  ): Promise<{ saved: boolean; error?: string }> => {
+    if (workoutSaveLocks.current.has(checkInId)) return { saved: false };
     workoutSaveLocks.current.add(checkInId);
     setSavingCheckInIds((prev) => [...prev, checkInId]);
     try {
-      if (await onSaveWorkouts(checkInId, workouts, notify)) {
+      const result = await onSaveWorkouts(
+        checkInId,
+        workoutKeys,
+        checkInTime,
+        trainerComment,
+        notify,
+      );
+      if (result.saved) {
         setWorkoutDrafts((prev) => {
           const next = { ...prev };
           delete next[checkInId];
           return next;
         });
-        return true;
+        setCheckInTimeDrafts((prev) => {
+          const next = { ...prev };
+          delete next[checkInId];
+          return next;
+        });
+        setTrainerCommentDrafts((prev) => {
+          const next = { ...prev };
+          delete next[checkInId];
+          return next;
+        });
       }
-      return false;
+      return result;
     } finally {
       workoutSaveLocks.current.delete(checkInId);
       setSavingCheckInIds((prev) => prev.filter((id) => id !== checkInId));
@@ -294,11 +464,11 @@ export function BatchAttendanceScreen({
   };
 
   const handleSaveAllWorkouts = async () => {
-    if (bulkSaveLock.current || dirtyCheckIns.length < 2) return;
+    if (bulkSaveLock.current || dirtyCheckIns.length === 0) return;
     const pending = dirtyCheckIns.filter(
       ({ entry }) => !workoutSaveLocks.current.has(entry.id),
     );
-    if (pending.length < 2) return;
+    if (pending.length === 0) return;
 
     bulkSaveLock.current = true;
     setBulkSaveInProgress(true);
@@ -310,21 +480,40 @@ export function BatchAttendanceScreen({
 
     try {
       const results = await Promise.all(
-        pending.map(async ({ entry, member, workouts }) => ({
+        pending.map(
+          async ({ entry, member, workoutKeys, checkInTime, trainerComment }) => ({
           memberName: member.name,
-          saved: await handleSaveWorkouts(entry.id, workouts, false).catch(
-            () => false,
-          ),
-        })),
+          ...(await handleSaveWorkouts(
+            entry.id,
+            workoutKeys,
+            checkInTime,
+            trainerComment,
+            false,
+          ).catch((err) => ({
+            saved: false,
+            error: err instanceof Error ? err.message : 'Please try again.',
+          }))),
+          }),
+        ),
       );
       const saved = results.filter((result) => result.saved).length;
       const failedMembers = results
         .filter((result) => !result.saved)
         .map((result) => result.memberName);
+      const failureDetails = [
+        ...new Set(
+          results
+            .filter((result) => !result.saved && result.error)
+            .flatMap((result) =>
+              result.error ? [result.error] : [],
+            ),
+        ),
+      ];
       setBulkSaveResult({
         saved,
         total: pending.length,
         failedMembers,
+        failureDetails,
       });
     } finally {
       bulkSaveLock.current = false;
@@ -337,29 +526,51 @@ export function BatchAttendanceScreen({
     }
   };
 
+  const handleDeleteSelectedCheckIns = async () => {
+    if (bulkDeleteInProgress || selectedCheckIns.length === 0) return;
+    const checkInIds = selectedCheckIns.map(({ entry }) => entry.id);
+    setBulkDeleteInProgress(true);
+    try {
+      for (const checkInId of checkInIds) {
+        await onRemoveCheckIn(checkInId);
+      }
+    } finally {
+      setBulkDeleteInProgress(false);
+      setDeleteConfirmOpen(false);
+    }
+  };
+
   const handleExportCsv = () => {
     const header = [
       'Session Date',
       'Athlete Name',
       'Member ID',
       'Check-In Time',
-      'Agility',
-      'Flexibility',
-      'Core',
-      'Weight Training',
+      ...workouts.map(({ label }) => label),
       'Status',
+      'Trainer Comment',
     ];
-    const rows = enrichedCheckIns.map(({ entry, member, completedAll }) => [
-      entry.sessionDate,
-      `"${member.name}"`,
-      member.pfId,
-      entry.checkInTime,
-      entry.workouts.agility ? 'Done' : 'Pending',
-      entry.workouts.flexibility ? 'Done' : 'Pending',
-      entry.workouts.core ? 'Done' : 'Pending',
-      entry.workouts.weightTraining ? 'Done' : 'Pending',
-      completedAll ? 'Completed' : 'In Progress',
-    ]);
+    const csvValue = (value: string) => `"${value.replace(/"/g, '""')}"`;
+    const rows = enrichedCheckIns.map(
+      ({
+        entry,
+        member,
+        checkInTime,
+        completedAll,
+        workoutKeys,
+        trainerComment,
+      }) => [
+        entry.sessionDate,
+        csvValue(member.name),
+        member.pfId,
+        checkInTime,
+        ...workouts.map(({ key }) =>
+          workoutKeys.includes(key) ? 'Done' : 'Pending',
+        ),
+        completedAll ? 'Completed' : 'In Progress',
+        csvValue(trainerComment),
+      ],
+    );
     const csv = [header.join(','), ...rows.map((r) => r.join(','))].join('\n');
     const blob = new Blob([csv], { type: 'text/csv;charset=utf-8;' });
     const url = URL.createObjectURL(blob);
@@ -446,12 +657,25 @@ export function BatchAttendanceScreen({
         </div>
       </div>
 
-      {/* Asymmetrical 5:7 Desktop Split Workspace */}
+      {workoutCatalogError && (
+        <p
+          className="rounded border border-[#EF4444]/40 bg-[#E62020]/10 px-3 py-2 text-sm text-[#FCA5A5]"
+          role="alert"
+        >
+          Workout categories could not be loaded: {workoutCatalogError}
+        </p>
+      )}
+
+      {/* Split workspace with an optional full-width checked-in roster */}
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
         {/* Left 5-Column Panel: Batch Check-In */}
         <section
+          id="batch-checkin-panel"
           aria-labelledby="batch-checkin-heading"
-          className="lg:col-span-5 rounded-lg border border-white/[0.10] bg-[#141824] p-5 sm:p-6 space-y-5 no-print"
+          hidden={batchCheckInCollapsed}
+          className={`lg:col-span-5 rounded-lg border border-white/[0.10] bg-[#141824] p-5 sm:p-6 space-y-5 no-print ${
+            batchCheckInCollapsed ? 'hidden' : ''
+          }`}
         >
           {/* Card Header */}
           <div className="flex items-start justify-between gap-3">
@@ -654,14 +878,16 @@ export function BatchAttendanceScreen({
           </div>
         </section>
 
-        {/* Right 7-Column Panel: Date-Wise Checked-In Members */}
+        {/* Date-Wise Checked-In Members */}
         <section
           aria-labelledby="checked-in-heading"
-          className="lg:col-span-7 rounded-lg border border-white/[0.10] bg-[#141824] overflow-hidden print-surface"
+          className={`rounded-lg border border-white/[0.10] bg-[#141824] overflow-hidden print-surface ${
+            batchCheckInCollapsed ? 'lg:col-span-12' : 'lg:col-span-7'
+          }`}
         >
-          {/* Panel Header + Export Actions */}
-          <div className="p-5 sm:p-6 border-b border-white/[0.08] flex flex-col xl:flex-row xl:items-center justify-between gap-4">
-            <div>
+          {/* Panel Header + Common Attendance Actions */}
+          <div className="flex flex-wrap items-center justify-between gap-4 border-b border-white/[0.08] p-5 sm:p-6">
+            <div className="min-w-[220px] flex-1">
               <h2
                 id="checked-in-heading"
                 className="font-display text-xl font-bold text-[#DFE2EF]"
@@ -677,35 +903,80 @@ export function BatchAttendanceScreen({
                 </p>
               )}
               <p className="mt-0.5 text-xs text-[#9AA7B8]">
-                Select each athlete&apos;s workouts, then save the row for{' '}
+                Save all attendance changes or select check-ins to delete for{' '}
                 <span className="font-mono text-[#DFE2EF]">{selectedDate}</span>
               </p>
             </div>
 
-            <div className="flex items-center gap-3 self-start xl:self-auto no-print">
-              {dirtyCheckIns.length > 1 && (
-                <button
-                  type="button"
-                  disabled={bulkSaveInProgress || savingCheckInIds.length > 0}
-                  onClick={() => void handleSaveAllWorkouts()}
-                  aria-busy={bulkSaveInProgress}
-                  className="inline-flex h-10 items-center justify-center gap-2 rounded-md border border-[#10B981]/35 bg-[#10B981]/10 px-3 text-xs font-semibold text-[#4EDEA3] transition-colors hover:bg-[#10B981]/20 disabled:cursor-not-allowed disabled:opacity-50"
-                >
-                  {bulkSaveInProgress ? (
-                    <LoaderCircle className="h-4 w-4 animate-spin" />
-                  ) : (
-                    <Save className="h-4 w-4" />
-                  )}
-                  {bulkSaveInProgress
-                    ? `Saving ${bulkSaveCount}...`
-                    : `Save All (${dirtyCheckIns.length})`}
-                </button>
-              )}
-              <div
-                role="group"
-                aria-label="Export attendance"
-                className="inline-flex items-center gap-2"
+            <div
+              role="group"
+              aria-label="Attendance actions and exports"
+              className="flex min-w-0 flex-wrap items-center justify-end gap-2 no-print"
+            >
+              <button
+                type="button"
+                aria-controls="batch-checkin-panel"
+                aria-expanded={!batchCheckInCollapsed}
+                onClick={() =>
+                  setBatchCheckInCollapsed((collapsed) => !collapsed)
+                }
+                title={
+                  batchCheckInCollapsed
+                    ? 'Show batch check-in panel'
+                    : 'Collapse batch check-in panel'
+                }
+                className="inline-flex h-10 items-center justify-center gap-2 rounded-md border border-white/10 bg-[#0D111C] px-3 text-xs font-semibold text-[#DFE2EF] transition-colors hover:border-white/30 hover:bg-white/[0.06]"
               >
+                {batchCheckInCollapsed ? (
+                  <ChevronRight className="h-4 w-4" />
+                ) : (
+                  <ChevronLeft className="h-4 w-4" />
+                )}
+                {batchCheckInCollapsed
+                  ? 'Show Batch Check-In'
+                  : 'Hide Batch Check-In'}
+              </button>
+              <button
+                type="button"
+                disabled={
+                  dirtyCheckIns.length === 0 ||
+                  bulkSaveInProgress ||
+                  bulkDeleteInProgress ||
+                  savingCheckInIds.length > 0 ||
+                  removingCheckInId !== null
+                }
+                onClick={() => void handleSaveAllWorkouts()}
+                aria-busy={bulkSaveInProgress}
+                title={
+                  dirtyCheckIns.length > 0
+                    ? 'Save all unsaved attendance changes'
+                    : 'No unsaved attendance changes'
+                }
+                className="inline-flex h-10 items-center justify-center gap-2 rounded-md border border-[#10B981]/35 bg-[#10B981]/10 px-3 text-xs font-semibold text-[#4EDEA3] transition-colors hover:bg-[#10B981]/20 disabled:cursor-not-allowed disabled:opacity-50"
+              >
+                {bulkSaveInProgress ? (
+                  <LoaderCircle className="h-4 w-4 animate-spin" />
+                ) : (
+                  <Save className="h-4 w-4" />
+                )}
+                {bulkSaveInProgress
+                  ? `Saving ${bulkSaveCount}...`
+                  : `Save All (${dirtyCheckIns.length})`}
+              </button>
+              <button
+                type="button"
+                disabled={
+                  selectedCheckIns.length === 0 ||
+                  bulkDeleteInProgress ||
+                  bulkSaveInProgress ||
+                  removingCheckInId !== null
+                }
+                onClick={() => setDeleteConfirmOpen(true)}
+                className="inline-flex h-10 items-center justify-center gap-2 rounded-md border border-[#EF4444]/35 bg-[#E62020]/10 px-3 text-xs font-semibold text-[#F87171] transition-colors hover:bg-[#E62020]/20 disabled:cursor-not-allowed disabled:opacity-50"
+              >
+                <Trash2 className="h-4 w-4" />
+                Delete Selected ({selectedCheckIns.length})
+              </button>
               <button
                 type="button"
                 onClick={handleExportCsv}
@@ -724,7 +995,6 @@ export function BatchAttendanceScreen({
               >
                 <Printer className="h-4 w-4" />
               </button>
-              </div>
             </div>
           </div>
 
@@ -739,20 +1009,52 @@ export function BatchAttendanceScreen({
               aria-live="polite"
             >
               {bulkSaveResult.failedMembers.length === 0
-                ? `Saved workout changes for ${bulkSaveResult.saved} ${bulkSaveResult.saved === 1 ? 'member' : 'members'}.`
+                ? `Saved attendance changes for ${bulkSaveResult.saved} ${bulkSaveResult.saved === 1 ? 'member' : 'members'}.`
                 : `Saved ${bulkSaveResult.saved} of ${bulkSaveResult.total}. Could not save: ${bulkSaveResult.failedMembers.join(', ')}. Their changes remain available to retry.`}
+              {bulkSaveResult.failedMembers.length > 0 &&
+                bulkSaveResult.failureDetails[0] &&
+                ` ${bulkSaveResult.failureDetails[0]}`}
             </p>
           )}
 
           {/* Checked-In Roster Table */}
           <div className="overflow-x-auto">
-            <table className="w-full border-collapse text-left min-w-[680px]">
+            <table className="w-full table-fixed border-collapse text-left min-w-[1000px]">
+              <colgroup>
+                <col style={{ width: '20%' }} />
+                <col style={{ width: '14%' }} />
+                <col style={{ width: '48%' }} />
+                <col style={{ width: '18%' }} />
+              </colgroup>
               <thead>
                 <tr className="bg-[#0B0F19] border-b border-white/[0.08] font-mono text-[11px] font-medium uppercase tracking-[0.08em] text-[#64748B]">
-                  <th className="py-3.5 pl-5 pr-3">Athlete &amp; ID</th>
-                  <th className="py-3.5 px-3">Check-In Time</th>
+                  <th className="py-3.5 pl-5 pr-3">
+                    <div className="inline-flex items-center gap-2">
+                      <input
+                        ref={selectAllCheckInsRef}
+                        type="checkbox"
+                        checked={allCheckInsSelected}
+                        disabled={
+                          enrichedCheckIns.length === 0 ||
+                          bulkDeleteInProgress ||
+                          removingCheckInId !== null
+                        }
+                        onChange={(event) =>
+                          setSelectedCheckInIds(
+                            event.currentTarget.checked
+                              ? enrichedCheckIns.map(({ entry }) => entry.id)
+                              : [],
+                          )
+                        }
+                        aria-label="Select all check-ins"
+                        className="h-4 w-4 shrink-0 accent-[#E62020] disabled:cursor-not-allowed"
+                      />
+                      <span>Athlete &amp; ID</span>
+                    </div>
+                  </th>
+                  <th className="py-3.5 px-2">Check-In Time</th>
                   <th className="py-3.5 px-3">Workout</th>
-                  <th className="py-3.5 pl-3 pr-5 text-right">Actions</th>
+                  <th className="py-3.5 px-3">Trainer Comment</th>
                 </tr>
               </thead>
               <tbody className="divide-y divide-white/[0.06]">
@@ -769,19 +1071,44 @@ export function BatchAttendanceScreen({
                   </tr>
                 ) : (
                   enrichedCheckIns.map(
-                    ({ entry, member, workouts, hasUnsavedWorkouts }) => (
+                    ({
+                      entry,
+                      member,
+                      workoutKeys,
+                      checkInTime,
+                      trainerComment,
+                      hasUnsavedCheckInTime,
+                      hasUnsavedTrainerComment,
+                    }) => (
                       <tr
                         key={entry.id}
                         className="transition-colors duration-100 hover:bg-white/[0.025]"
                       >
                       {/* Athlete & ID */}
                       <td className="py-4 pl-5 pr-3 align-middle">
-                        <div className="flex items-center gap-3">
+                        <div className="flex min-w-0 items-center gap-2">
+                          <input
+                            type="checkbox"
+                            checked={selectedCheckInIdSet.has(entry.id)}
+                            disabled={
+                              bulkDeleteInProgress ||
+                              removingCheckInId !== null
+                            }
+                            onChange={() =>
+                              setSelectedCheckInIds((current) =>
+                                current.includes(entry.id)
+                                  ? current.filter((id) => id !== entry.id)
+                                  : [...current, entry.id],
+                              )
+                            }
+                            aria-label={`Select ${member.name} check-in`}
+                            className="h-4 w-4 shrink-0 accent-[#E62020] disabled:cursor-not-allowed"
+                          />
                           <MemberAvatar
                             initials={member.initials}
                           />
                           <div className="min-w-0">
-                            <p className="font-display text-sm sm:text-base font-semibold text-[#DFE2EF] whitespace-nowrap">
+                            <p className="font-display text-sm sm:text-base font-semibold text-[#DFE2EF] truncate">
                               {member.name}
                             </p>
                             <p className="font-mono text-[11px] text-[#9AA7B8] whitespace-nowrap">
@@ -791,83 +1118,82 @@ export function BatchAttendanceScreen({
                       </td>
 
                       {/* Check-In Time */}
-                      <td className="py-4 px-3 align-middle whitespace-nowrap">
-                        <p className="font-mono text-xs sm:text-sm font-semibold tabular-nums text-[#DFE2EF]">
-                          {entry.checkInTime}
-                        </p>
+                      <td className="py-4 px-1 align-middle">
+                        <input
+                          type="time"
+                          step={60}
+                          required
+                          value={checkInTime}
+                          onChange={(event) =>
+                            handleCheckInTimeChange(entry, event.target.value)
+                          }
+                          aria-label={`Check-in time for ${member.name}`}
+                          className={`h-8 w-[6.5rem] rounded border bg-[#0D111C] px-1 font-mono text-xs font-semibold tabular-nums text-[#DFE2EF] focus:border-[#10B981]/60 focus:outline-none ${
+                            hasUnsavedCheckInTime
+                              ? 'border-[#10B981]/55'
+                              : 'border-white/10'
+                          }`}
+                        />
                       </td>
 
                       {/* Workout Toggle Tags */}
                       <td className="py-4 px-3 align-middle">
-                        <div className="flex flex-wrap gap-1.5 max-w-[280px]">
-                          {WORKOUT_META.map(({ key, label }) => {
-                            const active = workouts[key];
-                            return (
-                              <button
-                                key={key}
-                                type="button"
-                                disabled={savingCheckInIds.includes(entry.id)}
-                                aria-pressed={active}
-                                onClick={() => handleToggleWorkout(entry, key)}
-                                className={`h-8 px-2.5 rounded text-xs font-medium inline-flex items-center gap-1.5 transition-all duration-150 whitespace-nowrap shrink-0 disabled:opacity-60 disabled:cursor-not-allowed ${
-                                  active
-                                    ? 'bg-[#E62020] hover:bg-[#EF3333] text-white font-semibold border border-[#EF4444]/60'
-                                    : 'bg-[#1D2332] hover:bg-[#262E42] text-[#CBD5E1] border border-white/10'
-                                }`}
-                              >
-                                <span>{label}</span>
-                                {active && <Check className="w-3.5 h-3.5 stroke-[2.6]" />}
-                              </button>
-                            );
-                          })}
+                        <div className="flex w-full flex-wrap gap-1.5">
+                          {workouts.length === 0 ? (
+                            <span className="text-xs text-[#9AA7B8]">
+                              No active workout categories.
+                            </span>
+                          ) : (
+                            workouts.map(({ key, label }) => {
+                              const active = workoutKeys.includes(key);
+                              return (
+                                <button
+                                  key={key}
+                                  type="button"
+                                  disabled={savingCheckInIds.includes(entry.id)}
+                                  aria-pressed={active}
+                                  onClick={() => handleToggleWorkout(entry, key)}
+                                  className={`h-8 px-2.5 rounded text-xs font-medium inline-flex items-center gap-1.5 transition-all duration-150 whitespace-nowrap shrink-0 disabled:opacity-60 disabled:cursor-not-allowed ${
+                                    active
+                                      ? 'bg-[#E62020] hover:bg-[#EF3333] text-white font-semibold border border-[#EF4444]/60'
+                                      : 'bg-[#1D2332] hover:bg-[#262E42] text-[#CBD5E1] border border-white/10'
+                                  }`}
+                                >
+                                  <span>{label}</span>
+                                  {active && <Check className="w-3.5 h-3.5 stroke-[2.6]" />}
+                                </button>
+                              );
+                            })
+                          )}
                         </div>
                       </td>
 
-                      {/* Row Actions */}
-                      <td className="py-4 pl-3 pr-5 align-middle text-right whitespace-nowrap">
-                        <div className="inline-flex items-center gap-2">
-                          <button
-                            type="button"
-                            disabled={
-                              !hasUnsavedWorkouts ||
-                              savingCheckInIds.length > 0 ||
-                              removingCheckInId === entry.id
-                            }
-                            onClick={() =>
-                              void handleSaveWorkouts(entry.id, workouts)
-                            }
-                            title={
-                              hasUnsavedWorkouts
-                                ? 'Save workout selections'
-                                : 'No unsaved workout changes'
-                            }
-                            aria-label={`Save workout selections for ${member.name}`}
-                            className="h-9 px-2.5 rounded font-mono text-xs font-semibold inline-flex items-center gap-1.5 transition-colors whitespace-nowrap border border-[#10B981]/35 bg-[#10B981]/10 text-[#4EDEA3] hover:bg-[#10B981]/20 disabled:border-white/10 disabled:bg-[#1B2130] disabled:text-[#64748B] disabled:cursor-not-allowed"
-                          >
-                            <Save className="w-3.5 h-3.5" />
-                            {savingCheckInIds.includes(entry.id) ? 'Saving' : 'Save'}
-                          </button>
-
-                          <button
-                            type="button"
-                            disabled={
-                              removingCheckInId !== null ||
-                              savingCheckInIds.includes(entry.id)
-                            }
-                            onClick={() => onRemoveCheckIn(entry.id)}
-                            aria-busy={removingCheckInId === entry.id}
-                            title={`Remove ${member.name} from ${selectedDate} attendance`}
-                            aria-label={`Remove ${member.name} check-in`}
-                            className="w-9 h-9 rounded bg-[#1B2130] hover:bg-[#EF4444]/15 border border-white/10 hover:border-[#EF4444]/40 text-[#9AA7B8] hover:text-[#F87171] inline-flex items-center justify-center transition-colors disabled:cursor-not-allowed disabled:opacity-50 no-print"
-                          >
-                            {removingCheckInId === entry.id ? (
-                              <LoaderCircle className="h-4 w-4 animate-spin" />
-                            ) : (
-                              <Trash2 className="w-4 h-4" />
-                            )}
-                          </button>
-                        </div>
+                      {/* Trainer Comment */}
+                      <td className="py-4 px-2 align-middle">
+                        <input
+                          type="text"
+                          maxLength={500}
+                          value={trainerComment}
+                          onChange={(event) =>
+                            handleTrainerCommentChange(
+                              entry,
+                              event.target.value,
+                            )
+                          }
+                          aria-label={`Trainer comment for ${member.name}`}
+                          title={trainerComment || 'Optional trainer comment'}
+                          placeholder="Optional note"
+                          className={`trainer-comment-input h-8 w-full min-w-[9rem] rounded border bg-[#0D111C] px-2 font-sans text-xs text-[#DFE2EF] placeholder:text-[#64748B] focus:border-[#10B981]/60 focus:outline-none ${
+                            hasUnsavedTrainerComment
+                              ? 'border-[#10B981]/55'
+                              : 'border-white/10'
+                          }`}
+                        />
+                        <span className="trainer-comment-print hidden break-words text-xs">
+                          {trainerComment || '—'}
+                        </span>
                       </td>
+
                       </tr>
                     ),
                   )
@@ -884,6 +1210,64 @@ export function BatchAttendanceScreen({
           </div>
         </section>
       </div>
+
+      {deleteConfirmOpen && (
+        <div
+          className="fixed inset-0 z-[60] flex items-center justify-center bg-black/75 backdrop-blur-sm p-4"
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="delete-checkins-title"
+          onMouseDown={(event) => {
+            if (
+              event.target === event.currentTarget &&
+              !bulkDeleteInProgress
+            ) {
+              setDeleteConfirmOpen(false);
+            }
+          }}
+        >
+          <div className="w-full max-w-md rounded-lg border border-white/15 bg-[#131C2E] p-5 shadow-2xl">
+            <h2
+              id="delete-checkins-title"
+              className="font-display text-lg font-bold text-[#DFE2EF]"
+            >
+              Delete {selectedCheckIns.length} selected check-in
+              {selectedCheckIns.length === 1 ? '' : 's'}?
+            </h2>
+            <p className="mt-2 text-sm text-[#9AA7B8]">
+              This removes the attendance records for {selectedDate} and restores
+              session credits when applicable.
+              {selectedCheckInsHaveUnsavedChanges &&
+                ' Unsaved workout or time changes for these check-ins will also be lost.'}
+            </p>
+            <div className="mt-5 flex justify-end gap-2">
+              <button
+                type="button"
+                disabled={bulkDeleteInProgress}
+                onClick={() => setDeleteConfirmOpen(false)}
+                className="h-9 rounded border border-white/15 px-3 text-sm text-[#DFE2EF] hover:bg-white/[0.05] disabled:cursor-not-allowed disabled:opacity-50"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                disabled={
+                  bulkDeleteInProgress || selectedCheckIns.length === 0
+                }
+                onClick={() => void handleDeleteSelectedCheckIns()}
+                className="inline-flex h-9 items-center gap-2 rounded bg-[#E62020] px-3 text-sm font-semibold text-white hover:bg-[#EF3333] disabled:cursor-not-allowed disabled:opacity-50"
+              >
+                {bulkDeleteInProgress ? (
+                  <LoaderCircle className="h-4 w-4 animate-spin" />
+                ) : (
+                  <Trash2 className="h-4 w-4" />
+                )}
+                {bulkDeleteInProgress ? 'Deleting...' : 'Delete check-ins'}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
 
       {memberPickerOpen && (
         <div

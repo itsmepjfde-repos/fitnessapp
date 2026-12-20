@@ -3,6 +3,7 @@ import {
   CalendarDays,
   Check,
   ExternalLink,
+  Info,
   LoaderCircle,
   MessageCircle,
   MessageSquare,
@@ -10,8 +11,9 @@ import {
 } from 'lucide-react';
 import {
   Member,
-  WORKOUT_META,
+  WorkoutCatalogItem,
   WorkoutKey,
+  getCompletedWorkoutKeys,
   getTodayIsoDate,
   shiftIsoDate,
 } from '../types/portal';
@@ -19,6 +21,8 @@ import { MemberAvatar } from './MemberAvatar';
 
 interface MemberHistoryDrawerProps {
   member: Member | null;
+  workouts: WorkoutCatalogItem[];
+  workoutCatalogError: string | null;
   onClose: () => void;
   onSendOutreach: (memberIds: string[], channel: 'WhatsApp' | 'SMS') => void;
   sendingOutreach: {
@@ -32,7 +36,7 @@ interface MemberHistoryDrawerProps {
 
 type DateWindow = 'all' | '7d' | '30d';
 
-const WORKOUT_COLORS: Record<WorkoutKey, string> = {
+const WORKOUT_COLORS: Partial<Record<WorkoutKey, string>> = {
   agility: 'bg-[#EF233C] text-white',
   flexibility: 'bg-[#10B981] text-[#052418]',
   core: 'bg-[#C3F400] text-[#172000]',
@@ -41,6 +45,8 @@ const WORKOUT_COLORS: Record<WorkoutKey, string> = {
 
 export function MemberHistoryDrawer({
   member,
+  workouts,
+  workoutCatalogError,
   onClose,
   onSendOutreach,
   sendingOutreach,
@@ -49,6 +55,9 @@ export function MemberHistoryDrawer({
   onJumpToAttendanceDate,
 }: MemberHistoryDrawerProps) {
   const [dateWindow, setDateWindow] = useState<DateWindow>('all');
+  const [expandedCommentId, setExpandedCommentId] = useState<string | null>(
+    null,
+  );
 
   const weeklyTraining = useMemo(() => {
     const today = getTodayIsoDate();
@@ -65,12 +74,10 @@ export function MemberHistoryDrawer({
     });
     const countsByDate = new Map<string, Record<WorkoutKey, number>>();
     for (const { date } of days) {
-      countsByDate.set(date, {
-        agility: 0,
-        flexibility: 0,
-        core: 0,
-        weightTraining: 0,
-      });
+      countsByDate.set(
+        date,
+        Object.fromEntries(workouts.map(({ key }) => [key, 0])),
+      );
     }
 
     let totalVisits = 0;
@@ -78,15 +85,17 @@ export function MemberHistoryDrawer({
       const dailyCounts = countsByDate.get(visit.sessionDate);
       if (!dailyCounts) continue;
       totalVisits += 1;
-      for (const { key } of WORKOUT_META) {
-        if (visit.workouts[key]) dailyCounts[key] += 1;
+      for (const key of getCompletedWorkoutKeys(visit)) {
+        if (Object.prototype.hasOwnProperty.call(dailyCounts, key)) {
+          dailyCounts[key] += 1;
+        }
       }
     }
 
     return {
       days,
       totalVisits,
-      rows: WORKOUT_META.map(({ key, label }) => ({
+      rows: workouts.map(({ key, label }) => ({
         key,
         label,
         counts: days.map(
@@ -94,7 +103,7 @@ export function MemberHistoryDrawer({
         ),
       })),
     };
-  }, [member]);
+  }, [member, workouts]);
 
   const filteredVisits = useMemo(() => {
     if (!member) return [];
@@ -151,6 +160,15 @@ export function MemberHistoryDrawer({
 
         {/* Body */}
         <div className="flex-1 overflow-y-auto p-6 space-y-6">
+          {workoutCatalogError && (
+            <p
+              className="rounded border border-[#EF4444]/40 bg-[#E62020]/10 px-3 py-2 text-sm text-[#FCA5A5]"
+              role="alert"
+            >
+              Workout categories could not be loaded: {workoutCatalogError}
+            </p>
+          )}
+
           {/* Summary Metrics */}
           <div className="grid grid-cols-2 gap-3">
             <div className="rounded-md border border-white/[0.08] bg-[#161D2E] p-3.5">
@@ -215,7 +233,8 @@ export function MemberHistoryDrawer({
             ) : (
               <div className="space-y-2.5">
                 {filteredVisits.map((visit) => {
-                  const doneCount = Object.values(visit.workouts).filter(Boolean).length;
+                  const completedKeys = new Set(getCompletedWorkoutKeys(visit));
+                  const doneCount = completedKeys.size;
                   const savingWorkout = pendingWorkoutTags.some(
                     (tag) => tag.checkInId === visit.checkInId,
                   );
@@ -233,28 +252,80 @@ export function MemberHistoryDrawer({
                             {visit.checkInTime}
                           </span>
                         </div>
-                        <button
-                          type="button"
-                          onClick={() => {
-                            onJumpToAttendanceDate(visit.sessionDate);
-                            onClose();
-                          }}
-                          className="inline-flex items-center gap-1 font-mono text-[10px] font-semibold uppercase tracking-wider text-[#4EDEA3] hover:text-[#6FFBEE] whitespace-nowrap shrink-0"
-                        >
-                          Open Day
-                          <ExternalLink className="w-3 h-3" />
-                        </button>
+                        <div className="flex items-center gap-2 shrink-0">
+                          {visit.trainerComment?.trim() && (
+                            <button
+                              type="button"
+                              onClick={() =>
+                                setExpandedCommentId((current) =>
+                                  current === visit.checkInId
+                                    ? null
+                                    : visit.checkInId,
+                                )
+                              }
+                              aria-label={`Show trainer comment for ${visit.sessionDate}`}
+                              aria-expanded={
+                                expandedCommentId === visit.checkInId
+                              }
+                              aria-controls={
+                                expandedCommentId === visit.checkInId
+                                  ? `trainer-comment-${visit.checkInId}`
+                                  : undefined
+                              }
+                              title="Show trainer comment"
+                              className={`rounded p-1 transition-colors ${
+                                expandedCommentId === visit.checkInId
+                                  ? 'text-[#4EDEA3] bg-[#10B981]/10'
+                                  : 'text-[#9AA7B8] hover:text-[#6FFBEE] hover:bg-white/[0.06]'
+                              }`}
+                            >
+                              <Info className="h-4 w-4" />
+                            </button>
+                          )}
+                          <button
+                            type="button"
+                            onClick={() => {
+                              onJumpToAttendanceDate(visit.sessionDate);
+                              onClose();
+                            }}
+                            className="inline-flex items-center gap-1 font-mono text-[10px] font-semibold uppercase tracking-wider text-[#4EDEA3] hover:text-[#6FFBEE] whitespace-nowrap"
+                          >
+                            Open Day
+                            <ExternalLink className="w-3 h-3" />
+                          </button>
+                        </div>
                       </div>
 
+                      {visit.trainerComment?.trim() &&
+                        expandedCommentId === visit.checkInId && (
+                          <div
+                            id={`trainer-comment-${visit.checkInId}`}
+                            role="note"
+                            className="rounded border border-[#10B981]/20 bg-[#0B101C] px-3 py-2"
+                          >
+                            <p className="font-mono text-[9px] font-semibold uppercase tracking-wider text-[#4EDEA3]">
+                              Trainer Comment
+                            </p>
+                            <p className="mt-1 whitespace-pre-wrap break-words text-xs leading-relaxed text-[#DFE2EF]">
+                              {visit.trainerComment}
+                            </p>
+                          </div>
+                        )}
+
                       <div className="flex flex-wrap items-center gap-1.5">
-                        {WORKOUT_META.map(({ key, label }) => {
-                          const active = visit.workouts[key];
+                        {workouts.map(({ key, label, isActive }) => {
+                          const active = completedKeys.has(key);
                           return (
                             <button
                               key={key}
                               type="button"
                               disabled={savingWorkout}
                               aria-pressed={active}
+                              title={
+                                isActive
+                                  ? label
+                                  : `${label} is inactive but retained in history`
+                              }
                               aria-busy={pendingWorkoutTags.some(
                                 (tag) =>
                                   tag.checkInId === visit.checkInId &&
@@ -268,6 +339,11 @@ export function MemberHistoryDrawer({
                               }`}
                             >
                               <span>{label}</span>
+                              {!isActive && (
+                                <span className="font-mono text-[8px] uppercase tracking-wide opacity-75">
+                                  Legacy
+                                </span>
+                              )}
                               {pendingWorkoutTags.some(
                                 (tag) =>
                                   tag.checkInId === visit.checkInId &&
@@ -281,7 +357,7 @@ export function MemberHistoryDrawer({
                           );
                         })}
                         <span className="ml-auto font-mono text-[10px] tabular-nums text-[#9AA7B8]">
-                          {doneCount}/4 done
+                          {doneCount} tagged
                         </span>
                       </div>
                     </div>
@@ -358,7 +434,8 @@ export function MemberHistoryDrawer({
                                 }
                                 className={`flex h-8 items-center justify-center rounded ${
                                   count > 0
-                                    ? WORKOUT_COLORS[row.key]
+                                    ? WORKOUT_COLORS[row.key] ??
+                                      'bg-[#EF233C] text-white'
                                     : 'bg-[#161D2E] text-[#64748B]'
                                 }`}
                               >

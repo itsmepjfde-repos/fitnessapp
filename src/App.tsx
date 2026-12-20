@@ -1,4 +1,5 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
+import { AnalyticsScreen } from './components/AnalyticsScreen';
 import { AddMemberModal } from './components/AddMemberModal';
 import { BatchAttendanceScreen } from './components/BatchAttendanceScreen';
 import { LoginScreen } from './components/LoginScreen';
@@ -16,6 +17,13 @@ export default function App() {
     selectedDate,
     members,
     checkIns,
+    workouts,
+    workoutCatalogError,
+    analytics,
+    selectedAnalyticsMonth,
+    loadingAnalytics,
+    refreshingAnalytics,
+    analyticsError,
     queuedMemberIds,
     outreachTemplate,
     outreachTemplateSaveStatus,
@@ -34,6 +42,8 @@ export default function App() {
     signIn,
     signOut,
     setActiveView,
+    loadAnalytics,
+    refreshAnalytics,
     loadAttendanceForDate,
     queueMember,
     unqueueMember,
@@ -51,6 +61,13 @@ export default function App() {
 
   const [addMemberOpen, setAddMemberOpen] = useState(false);
   const [historyMemberId, setHistoryMemberId] = useState<string | null>(null);
+  const activeWorkouts = workouts.filter((workout) => workout.isActive);
+
+  useEffect(() => {
+    if (session && activeView === 'analytics') {
+      void loadAnalytics();
+    }
+  }, [activeView, loadAnalytics, session]);
 
   const historyMember =
     historyMemberId !== null
@@ -83,6 +100,8 @@ export default function App() {
                 selectedDate={selectedDate}
                 members={members}
                 checkIns={checkIns}
+                workouts={activeWorkouts}
+                workoutCatalogError={workoutCatalogError}
                 queuedMemberIds={queuedMemberIds}
                 loadingAttendanceDate={loadingAttendanceDate}
                 confirmingBatchCheckIn={confirmingBatchCheckIn}
@@ -96,7 +115,7 @@ export default function App() {
                 onSaveWorkouts={saveWorkoutTags}
                 onRemoveCheckIn={removeCheckIn}
               />
-            ) : (
+            ) : activeView === 'directory' ? (
               <MemberDirectoryScreen
                 members={members}
                 outreachTemplate={outreachTemplate}
@@ -108,6 +127,20 @@ export default function App() {
                 onSendOutreach={sendOutreach}
                 onOpenAddMember={() => setAddMemberOpen(true)}
                 onSelectHistoryMember={(id) => setHistoryMemberId(id)}
+              />
+            ) : (
+              <AnalyticsScreen
+                analytics={analytics}
+                selectedMonth={selectedAnalyticsMonth}
+                loading={loadingAnalytics}
+                refreshing={refreshingAnalytics}
+                error={analyticsError}
+                onSelectMonth={(month) => {
+                  void loadAnalytics(month);
+                }}
+                onRefresh={() => {
+                  void refreshAnalytics();
+                }}
               />
             )}
           </main>
@@ -138,6 +171,8 @@ export default function App() {
 
       <MemberHistoryDrawer
         member={historyMember}
+        workouts={workouts}
+        workoutCatalogError={workoutCatalogError}
         onClose={() => setHistoryMemberId(null)}
         onSendOutreach={sendOutreach}
         sendingOutreach={sendingOutreach}

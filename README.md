@@ -11,6 +11,22 @@
 
 When `MYSQL_HOST` is empty, the app uses local preview data. That data is
 in-memory and is not suitable for a deployed environment.
+Local development listens on `127.0.0.1`. Set `HOST=0.0.0.0` only if you need
+to access the dev server from another device on your network.
+For an existing MySQL database, apply `db/add_workouts_table.sql`, then run
+`db/migrate_checkin_workouts_to_catalog.sql` once to connect attendance tags
+to the catalog. The migration preserves tag rows while rebuilding the
+association table for TiDB compatibility. Agility and Flexibility are retained
+as inactive legacy categories so historical check-ins remain valid. The
+authenticated API and UI read the active catalog for new check-ins; inactive
+categories remain visible and editable in member history.
+For attendance notes, apply `db/add_attendance_trainer_comment.sql` once to
+add the optional per-check-in trainer comment column.
+Attendance rows support inline check-in time edits; the shared Save All action
+persists time, workout changes, and optional per-check-in trainer comments
+together. Comments are limited to 500 characters and can be viewed from the
+info icon beside the matching visit in Workout Analytics. Select rows with the
+table checkboxes to remove check-ins in bulk after confirmation.
 
 ## Deploy to Vercel
 
@@ -44,3 +60,15 @@ Vercel's environment settings rather than committing them.
 ## Validate before deployment
 
 Run `npm run lint` and `npm run build`.
+
+
+
+***
+Implemented the Analytics dashboard and manual refresh flow.
+
+Added authenticated APIs: GET /api/analytics reads saved rollups; POST /api/analytics/refresh recalculates and saves them.
+Added the month selector and three charts, with refresh status, in AnalyticsScreen.tsx. Analytics is available from the navigation.
+Added MySQL rollup tables to schema.sql and a one-time migration for your existing database: add_analytics_rollups.sql.
+Before using it with MySQL: apply the migration once to the same database your app uses, then restart the app and click Refresh analytics. Normal page loads will read the saved aggregates; after new attendance is recorded, click Refresh again. I haven’t applied the migration or run the aggregation against your database.
+
+Type-check and production build passed. I also tested refresh and chart display in isolated preview mode. The MySQL aggregation code has not been validated against your live database.

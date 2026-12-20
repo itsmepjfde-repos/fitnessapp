@@ -11,10 +11,10 @@ import {
 import { MySqlPortalRepository } from './server/mysqlRepo.ts';
 import { PreviewPortalRepository } from './server/previewRepo.ts';
 import {
-  ALLOWED_WORKOUT_KEYS,
   DATE_REGEX,
+  MONTH_REGEX,
   PortalRepository,
-  WorkoutKey,
+  WORKOUT_CATALOG_MIGRATION_REQUIRED,
   getTodayIsoDate,
 } from './server/types.ts';
 
@@ -48,13 +48,20 @@ function validateVercelConfiguration(): void {
 
 function isWorkoutSelection(
   value: unknown,
-): value is Record<WorkoutKey, boolean> {
+): value is Record<string, boolean> {
   if (typeof value !== 'object' || value === null || Array.isArray(value)) {
     return false;
   }
-  const selection = value as Partial<Record<WorkoutKey, unknown>>;
-  return ALLOWED_WORKOUT_KEYS.every(
-    (key) => typeof selection[key] === 'boolean',
+  const selection = value as Record<string, unknown>;
+  return Object.entries(selection).every(
+    ([key, selected]) => key.trim().length > 0 && typeof selected === 'boolean',
+  );
+}
+
+function isWorkoutKeySelection(value: unknown): value is string[] {
+  return (
+    Array.isArray(value) &&
+    value.every((key) => typeof key === 'string' && key.trim().length > 0)
   );
 }
 
@@ -136,6 +143,37 @@ export async function createApp() {
 
   app.get('/api/auth/me', requireAuth, (req: AuthenticatedRequest, res) => {
     res.json({ coach: req.coach });
+  });
+
+  // --- Persisted Analytics Endpoints ---
+  app.get('/api/analytics', requireAuth, async (req, res) => {
+    try {
+      const rawMonth = req.query.month;
+      const month = typeof rawMonth === 'string' ? rawMonth.trim() : undefined;
+      if (
+        rawMonth !== undefined &&
+        (typeof rawMonth !== 'string' || !MONTH_REGEX.test(month ?? ''))
+      ) {
+        res.status(400).json({ error: 'Month must be formatted as YYYY-MM.' });
+        return;
+      }
+
+      const analytics = await repo.getAnalytics(month);
+      res.json({ analytics });
+    } catch (err) {
+      console.error('Failed to load analytics:', err);
+      res.status(500).json({ error: 'Failed to load saved analytics.' });
+    }
+  });
+
+  app.post('/api/analytics/refresh', requireAuth, async (_req, res) => {
+    try {
+      const analytics = await repo.refreshAnalytics();
+      res.json({ analytics });
+    } catch (err) {
+      console.error('Failed to refresh analytics:', err);
+      res.status(500).json({ error: 'Failed to refresh analytics.' });
+    }
   });
 
   // --- Member Directory & Date-Wise History Endpoints ---
@@ -229,6 +267,26 @@ export async function createApp() {
   });
 
   // --- Date-Wise Attendance & Workout Tag Endpoints ---
+  app.get('/api/workouts', requireAuth, async (req, res) => {
+    try {
+      const rawIncludeInactive = req.query.includeInactive;
+      if (
+        rawIncludeInactive !== undefined &&
+        rawIncludeInactive !== 'true' &&
+        rawIncludeInactive !== 'false'
+      ) {
+        res.status(400).json({ error: 'includeInactive must be true or false.' });
+        return;
+      }
+
+      const workouts = await repo.listWorkouts(rawIncludeInactive === 'true');
+      res.json({ workouts });
+    } catch (err) {
+      console.error('Failed to fetch workouts:', err);
+      res.status(500).json({ error: 'Failed to load workouts.' });
+    }
+  });
+
   app.get('/api/attendance', requireAuth, async (req, res) => {
     try {
       const rawDate =
@@ -291,10 +349,106 @@ export async function createApp() {
     }
   });
 
+  app.patch('/api/attendance/:id', requireAuth, async (req, res) => {
+    try {
+      const checkInId = String(req.params.id || '').trim();
+      const hasCheckInTime = Object.prototype.hasOwnProperty.call(
+        req.body ?? {},
+        'checkInTime',
+      );
+      const checkInTime =
+        typeof req.body?.checkInTime === 'string'
+          ? req.body.checkInTime.trim()
+          : undefined;
+      const hasWorkoutKeys = Object.prototype.hasOwnProperty.call(
+        req.body ?? {},
+        'workoutKeys',
+      );
+      const rawWorkoutKeys: unknown = req.body?.workoutKeys;
+      const workoutKeys = isWorkoutKeySelection(rawWorkoutKeys)
+        ? rawWorkoutKeys
+        : undefined;
+      const hasTrainerComment = Object.prototype.hasOwnProperty.call(
+        req.body ?? {},
+        'trainerComment',
+      );
+      const rawTrainerComment: unknown = req.body?.trainerComment;
+      const hasValidTrainerComment =
+        rawTrainerComment === null ||
+        (typeof rawTrainerComment === 'string' &&
+          rawTrainerComment.length <= 500);
+      const trainerComment =
+        typeof rawTrainerComment === 'string'
+          ? rawTrainerComment.trim() || null
+          : null;
+
+      if (!checkInId) {
+        res.status(400).json({ error: 'Invalid check-in ID.' });
+        return;
+      }
+      if (hasTrainerComment && !hasValidTrainerComment) {
+        res.status(400).json({
+          error: 'Trainer comment must be 500 characters or fewer.',
+        });
+        return;
+      }
+      if (
+        (hasCheckInTime &&
+          (!checkInTime || !/^([01]\d|2[0-3]):[0-5]\d$/.test(checkInTime))) ||
+        (hasWorkoutKeys && !workoutKeys) ||
+        (!hasCheckInTime && !hasWorkoutKeys && !hasTrainerComment)
+      ) {
+        res.status(400).json({
+          error:
+            'Provide a valid check-in time, workout selection, or trainer comment.',
+        });
+        return;
+      }
+
+      if (workoutKeys) {
+        const activeWorkoutKeys = new Set(
+          (await repo.listWorkouts()).map(({ key }) => key),
+        );
+        if (workoutKeys.some((key) => !activeWorkoutKeys.has(key))) {
+          res.status(400).json({ error: 'Workout key is not recognized.' });
+          return;
+        }
+      }
+
+      const updated = await repo.toggleCheckInWorkout({
+        checkInId,
+        workoutKeys,
+        checkInTime,
+        trainerComment: hasTrainerComment ? trainerComment : undefined,
+      });
+      if (!updated) {
+        res.status(404).json({ error: 'Check-in entry not found.' });
+        return;
+      }
+      res.json({ checkIn: updated });
+    } catch (err) {
+      if (
+        err instanceof Error &&
+        err.message === WORKOUT_CATALOG_MIGRATION_REQUIRED
+      ) {
+        res.status(409).json({
+          error:
+            'Workout selections were not stored. Run db/migrate_checkin_workouts_to_catalog.sql against the existing MySQL database, then retry.',
+        });
+        return;
+      }
+      console.error('Failed to update attendance details:', err);
+      res.status(500).json({ error: 'Failed to save attendance changes.' });
+    }
+  });
+
   app.patch('/api/attendance/:id/workouts', requireAuth, async (req, res) => {
     try {
       const checkInId = String(req.params.id || '').trim();
-      const workoutKey = req.body?.workoutKey as WorkoutKey | undefined;
+      const workoutKey =
+        typeof req.body?.workoutKey === 'string'
+          ? req.body.workoutKey.trim()
+          : undefined;
       const allDone =
         typeof req.body?.allDone === 'boolean' ? req.body.allDone : undefined;
       const hasWorkouts = Object.prototype.hasOwnProperty.call(
@@ -304,19 +458,47 @@ export async function createApp() {
       const workouts = isWorkoutSelection(req.body?.workouts)
         ? req.body.workouts
         : undefined;
+      const hasWorkoutKeys = Object.prototype.hasOwnProperty.call(
+        req.body ?? {},
+        'workoutKeys',
+      );
+      const rawWorkoutKeys: unknown = req.body?.workoutKeys;
+      const workoutKeys = isWorkoutKeySelection(rawWorkoutKeys)
+        ? rawWorkoutKeys
+        : undefined;
 
       if (!checkInId) {
         res.status(400).json({ error: 'Invalid check-in ID.' });
         return;
       }
-      if (hasWorkouts && !workouts) {
+      if ((hasWorkouts && !workouts) || (hasWorkoutKeys && !workoutKeys)) {
         res.status(400).json({ error: 'Provide a valid set of workout selections.' });
+        return;
+      }
+      if (workouts && workoutKeys) {
+        res.status(400).json({ error: 'Provide only one workout selection format.' });
+        return;
+      }
+      const allWorkouts = await repo.listWorkouts(true);
+      const knownWorkoutKeys = new Set(allWorkouts.map(({ key }) => key));
+      const activeWorkoutKeys = new Set(
+        allWorkouts.filter(({ isActive }) => isActive).map(({ key }) => key),
+      );
+      if (
+        (workouts &&
+          Object.keys(workouts).some((key) => !knownWorkoutKeys.has(key))) ||
+        (workoutKey && !knownWorkoutKeys.has(workoutKey)) ||
+        (workoutKeys &&
+          workoutKeys.some((key) => !activeWorkoutKeys.has(key)))
+      ) {
+        res.status(400).json({ error: 'Workout key is not recognized.' });
         return;
       }
       if (
         !workouts &&
+        !workoutKeys &&
         allDone === undefined &&
-        (!workoutKey || !ALLOWED_WORKOUT_KEYS.includes(workoutKey))
+        !workoutKey
       ) {
         res.status(400).json({
           error: 'Provide a valid workoutKey, allDone flag, or workout selections.',
@@ -329,6 +511,7 @@ export async function createApp() {
         workoutKey,
         allDone,
         workouts,
+        workoutKeys,
       });
       if (!updated) {
         res.status(404).json({ error: 'Check-in entry not found.' });
@@ -463,9 +646,11 @@ if (process.env.VERCEL !== '1') {
   createApp()
     .then((app) => {
       const port = Number(process.env.PORT) || 3000;
-      app.listen(port, '0.0.0.0', () => {
+      const host =
+        process.env.HOST || (process.env.NODE_ENV === 'production' ? '0.0.0.0' : '127.0.0.1');
+      app.listen(port, host, () => {
         console.log(
-          `DANNY'STHENICS Coach Pro server running on http://0.0.0.0:${port}`,
+          `DANNY'STHENICS Coach Pro server running on http://${host}:${port}`,
         );
       });
     })

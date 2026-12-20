@@ -1,21 +1,34 @@
-import mysql, { Pool, ResultSetHeader, RowDataPacket } from 'mysql2/promise';
+import mysql, {
+  Pool,
+  PoolConnection,
+  ResultSetHeader,
+  RowDataPacket,
+} from 'mysql2/promise';
 import { hashPassword, safeEqualSecret, verifyPassword } from './auth.ts';
 import {
-  ALLOWED_WORKOUT_KEYS,
+  AnalyticsHourlySeries,
+  AnalyticsSnapshot,
   AuthStatusResponse,
   CheckInEntry,
   CoachAccount,
   MemberDateWorkoutEntry,
   MemberOutreachLog,
   MemberRecord,
+  MonthlyMemberStatusCounts,
   OutreachDispatchBanner,
   PortalRepository,
   WeeklyProgressPoint,
+  WORKOUT_CATALOG_MIGRATION_REQUIRED,
+  WorkoutCatalogItem,
   WorkoutKey,
   computeStatusFromDays,
   formatLastAttendedLabel,
   formatTimeNow,
   fromDbWorkoutKey,
+  getLastCompletedMonthLabel,
+  getRecentCompletedMonthLabels,
+  getTodayIsoDate,
+  shiftMonthLabel,
   toDbWorkoutKey,
 } from './types.ts';
 
@@ -43,7 +56,7 @@ function formatDbDate(val: Date | string | null): string {
 function formatDbTime(val: Date | string | null): string {
   if (!val) return '07:00 AM';
   if (typeof val === 'string') {
-    const match = val.match(/(?:T|\s)(\d{2}):(\d{2})/);
+    const match = val.match(/(?:T|\s|^)(\d{2}):(\d{2})/);
     if (match) {
       const hours = Number(match[1]);
       const minutes = match[2];
@@ -71,6 +84,34 @@ function formatCoachNameFromEmail(email: string, fullName?: string): string {
     .map((p) => p.charAt(0).toUpperCase() + p.slice(1))
     .join(' ');
   return pretty.toLowerCase().startsWith('coach') ? pretty : `Coach ${pretty}`;
+}
+
+function monthsBetween(startMonth: string, endMonth: string): string[] {
+  const months: string[] = [];
+  for (
+    let month = startMonth;
+    month <= endMonth;
+    month = shiftMonthLabel(month, 1)
+  ) {
+    months.push(month);
+  }
+  return months;
+}
+
+async function insertAnalyticsRows(
+  connection: PoolConnection,
+  insertPrefix: string,
+  rows: Array<Array<string | number>>,
+): Promise<void> {
+  if (rows.length === 0) return;
+  const columnCount = rows[0].length;
+  for (let start = 0; start < rows.length; start += 100) {
+    const batch = rows.slice(start, start + 100);
+    const tuple = `(${Array.from({ length: columnCount }, () => '?').join(', ')})`;
+    const placeholders = batch.map(() => tuple).join(', ');
+    const values = batch.flat();
+    await connection.execute(`${insertPrefix} VALUES ${placeholders}`, values);
+  }
 }
 
 export class MySqlPortalRepository implements PortalRepository {
@@ -218,6 +259,7 @@ export class MySqlPortalRepository implements PortalRepository {
         c.member_id,
         c.session_date,
         c.checked_in_at,
+        c.trainer_comment,
         c.ingress_gate,
         c.workout_class_name,
         w.workout_key
@@ -225,7 +267,6 @@ export class MySqlPortalRepository implements PortalRepository {
       LEFT JOIN checkin_workouts w ON w.checkin_id = c.id
       ORDER BY c.session_date DESC, c.checked_in_at DESC
     `);
-
     const progressMap = new Map<string, WeeklyProgressPoint[]>();
     for (const r of progressRows) {
       const mId = String(r.member_id);
@@ -266,14 +307,20 @@ export class MySqlPortalRepository implements PortalRepository {
           checkInId: cId,
           sessionDate: formatDbDate(r.session_date),
           checkInTime: formatDbTime(r.checked_in_at),
+          trainerComment:
+            r.trainer_comment == null ? null : String(r.trainer_comment),
           workoutClassName: String(r.workout_class_name || 'Studio Session'),
           workouts: emptyWorkouts(),
+          workoutKeys: [],
         };
         memberCheckins.set(cId, entry);
       }
       if (r.workout_key) {
-        const mapped = fromDbWorkoutKey(String(r.workout_key));
-        if (mapped) entry.workouts[mapped] = true;
+        const key = fromDbWorkoutKey(String(r.workout_key));
+        entry.workoutKeys?.push(key);
+        if (Object.prototype.hasOwnProperty.call(entry.workouts, key)) {
+          entry.workouts[key] = true;
+        }
       }
     }
 
@@ -374,6 +421,268 @@ export class MySqlPortalRepository implements PortalRepository {
     return this.getMemberHistory(memberId);
   }
 
+  async getAnalytics(selectedMonth?: string): Promise<AnalyticsSnapshot> {
+    const [stateRows] = await this.pool.execute<RowDataPacket[]>(
+      `SELECT DATE_FORMAT(refreshed_at, '%Y-%m-%d %H:%i:%s') AS refreshed_at
+       FROM analytics_refresh_state WHERE id = 1`,
+    );
+    const [statusRows] = await this.pool.execute<RowDataPacket[]>(
+      `SELECT DATE_FORMAT(month_start, '%Y-%m') AS month_label,
+              active_count, at_risk_count, inactive_count
+       FROM analytics_member_status_rollups
+       ORDER BY month_start ASC`,
+    );
+    const availableMonths = statusRows.map((row) => String(row.month_label));
+    const defaultMonth =
+      availableMonths[availableMonths.length - 1] ?? getLastCompletedMonthLabel();
+    const month = selectedMonth ?? defaultMonth;
+    const [selectedRows] = await this.pool.execute<RowDataPacket[]>(
+      `SELECT hour_of_day, attended_days, average_checkins
+       FROM analytics_hourly_rollups
+       WHERE month_start = ?
+       ORDER BY hour_of_day ASC`,
+      [`${month}-01`],
+    );
+    const selectedAverages = Array<number>(24).fill(0);
+    let selectedAttendedDays = 0;
+    for (const row of selectedRows) {
+      const hour = Number(row.hour_of_day);
+      if (hour < 0 || hour > 23) continue;
+      selectedAttendedDays = Number(row.attended_days);
+      selectedAverages[hour] = Number(row.average_checkins);
+    }
+
+    const comparisonMonths = getRecentCompletedMonthLabels(6);
+    const comparisonPlaceholders = comparisonMonths.map(() => '?').join(', ');
+    const [comparisonRows] = await this.pool.execute<RowDataPacket[]>(
+      `SELECT DATE_FORMAT(month_start, '%Y-%m') AS month_label,
+              hour_of_day, attended_days, average_checkins
+       FROM analytics_hourly_rollups
+       WHERE month_start IN (${comparisonPlaceholders})
+       ORDER BY month_start ASC, hour_of_day ASC`,
+      comparisonMonths.map((label) => `${label}-01`),
+    );
+    const comparisonByMonth = new Map<string, AnalyticsHourlySeries>();
+    for (const label of comparisonMonths) {
+      comparisonByMonth.set(label, {
+        month: label,
+        attendedDays: 0,
+        averageCheckInsByHour: Array<number>(24).fill(0),
+      });
+    }
+    for (const row of comparisonRows) {
+      const series = comparisonByMonth.get(String(row.month_label));
+      const hour = Number(row.hour_of_day);
+      if (!series || hour < 0 || hour > 23) continue;
+      series.attendedDays = Number(row.attended_days);
+      series.averageCheckInsByHour[hour] = Number(row.average_checkins);
+    }
+
+    const memberStatuses: MonthlyMemberStatusCounts[] = statusRows.map((row) => ({
+      month: String(row.month_label),
+      active: Number(row.active_count),
+      atRisk: Number(row.at_risk_count),
+      inactive: Number(row.inactive_count),
+    }));
+
+    return {
+      selectedMonth: month,
+      availableMonths,
+      selectedMonthHourly: {
+        month,
+        attendedDays: selectedAttendedDays,
+        averageCheckInsByHour: selectedAverages,
+      },
+      sixMonthHourly: comparisonMonths.map(
+        (label) =>
+          comparisonByMonth.get(label) ?? {
+            month: label,
+            attendedDays: 0,
+            averageCheckInsByHour: Array<number>(24).fill(0),
+          },
+      ),
+      memberStatuses,
+      lastRefreshedAt: stateRows[0]?.refreshed_at
+        ? String(stateRows[0].refreshed_at)
+        : null,
+    };
+  }
+
+  async refreshAnalytics(): Promise<AnalyticsSnapshot> {
+    const connection = await this.pool.getConnection();
+    try {
+      await connection.beginTransaction();
+      const today = getTodayIsoDate();
+      const lastCompletedMonth = getLastCompletedMonthLabel(today);
+      const [rangeRows] = await connection.execute<RowDataPacket[]>(`
+        SELECT
+          (SELECT DATE_FORMAT(MIN(created_at), '%Y-%m')
+           FROM members WHERE is_active = 1) AS earliest_member_month,
+          (SELECT DATE_FORMAT(MIN(session_date), '%Y-%m')
+           FROM attendance_checkins) AS earliest_checkin_month
+      `);
+      const candidates = [
+        rangeRows[0]?.earliest_member_month,
+        rangeRows[0]?.earliest_checkin_month,
+      ]
+        .filter((value): value is string => typeof value === 'string' && value.length === 7)
+        .filter((value) => value <= lastCompletedMonth);
+      const firstMonth = candidates.sort()[0] ?? lastCompletedMonth;
+      const months = monthsBetween(firstMonth, lastCompletedMonth);
+      const startDate = `${firstMonth}-01`;
+      const endDate = `${shiftMonthLabel(lastCompletedMonth, 1)}-01`;
+
+      const [hourlyRows] = await connection.execute<RowDataPacket[]>(
+        `SELECT
+           DATE_FORMAT(c.session_date, '%Y-%m') AS month_label,
+           HOUR(c.checked_in_at) AS hour_of_day,
+           COUNT(*) AS checkin_count,
+           attended.attended_days
+         FROM attendance_checkins c
+         INNER JOIN (
+           SELECT DATE_FORMAT(session_date, '%Y-%m') AS month_label,
+                  COUNT(DISTINCT session_date) AS attended_days
+           FROM attendance_checkins
+           WHERE session_date >= ? AND session_date < ?
+           GROUP BY DATE_FORMAT(session_date, '%Y-%m')
+         ) attended
+           ON attended.month_label = DATE_FORMAT(c.session_date, '%Y-%m')
+         WHERE c.session_date >= ? AND c.session_date < ?
+         GROUP BY DATE_FORMAT(c.session_date, '%Y-%m'),
+                  HOUR(c.checked_in_at), attended.attended_days`,
+        [startDate, endDate, startDate, endDate],
+      );
+      const countByMonthHour = new Map<string, number>();
+      const attendedDaysByMonth = new Map<string, number>();
+      for (const row of hourlyRows) {
+        const label = String(row.month_label);
+        const hour = Number(row.hour_of_day);
+        countByMonthHour.set(`${label}:${hour}`, Number(row.checkin_count));
+        attendedDaysByMonth.set(label, Number(row.attended_days));
+      }
+
+      const hourlyRollups: Array<Array<string | number>> = [];
+      for (const label of months) {
+        const attendedDays = attendedDaysByMonth.get(label) ?? 0;
+        for (let hour = 0; hour < 24; hour += 1) {
+          const checkinCount = countByMonthHour.get(`${label}:${hour}`) ?? 0;
+          hourlyRollups.push([
+            `${label}-01`,
+            hour,
+            checkinCount,
+            attendedDays,
+            attendedDays > 0 ? checkinCount / attendedDays : 0,
+          ]);
+        }
+      }
+
+      const [statusRows] = await connection.execute<RowDataPacket[]>(
+        `WITH RECURSIVE calendar AS (
+           SELECT CAST(? AS DATE) AS month_start
+           UNION ALL
+           SELECT DATE_ADD(month_start, INTERVAL 1 MONTH)
+           FROM calendar
+           WHERE month_start < CAST(? AS DATE)
+         ),
+         member_last_visit AS (
+           SELECT calendar.month_start, m.id, MAX(c.session_date) AS last_visit
+           FROM calendar
+           INNER JOIN members m
+             ON m.is_active = 1
+             AND m.created_at < DATE_ADD(calendar.month_start, INTERVAL 1 MONTH)
+           LEFT JOIN attendance_checkins c
+             ON c.member_id = m.id
+             AND c.session_date <= LAST_DAY(calendar.month_start)
+           GROUP BY calendar.month_start, m.id
+         )
+         SELECT
+           DATE_FORMAT(month_start, '%Y-%m') AS month_label,
+           SUM(
+             CASE WHEN last_visit IS NOT NULL
+                       AND DATEDIFF(LAST_DAY(month_start), last_visit) <= 7
+                  THEN 1 ELSE 0 END
+           ) AS active_count,
+           SUM(
+             CASE WHEN last_visit IS NOT NULL
+                       AND DATEDIFF(LAST_DAY(month_start), last_visit) BETWEEN 8 AND 30
+                  THEN 1 ELSE 0 END
+           ) AS at_risk_count,
+           SUM(
+             CASE WHEN last_visit IS NULL
+                       OR DATEDIFF(LAST_DAY(month_start), last_visit) > 30
+                  THEN 1 ELSE 0 END
+           ) AS inactive_count
+         FROM member_last_visit
+         GROUP BY month_start
+         ORDER BY month_start ASC`,
+        [startDate, `${lastCompletedMonth}-01`],
+      );
+      const statusesByMonth = new Map<
+        string,
+        { active: number; atRisk: number; inactive: number }
+      >();
+      for (const row of statusRows) {
+        statusesByMonth.set(String(row.month_label), {
+          active: Number(row.active_count),
+          atRisk: Number(row.at_risk_count),
+          inactive: Number(row.inactive_count),
+        });
+      }
+      const statusRollups: Array<Array<string | number>> = months.map((label) => {
+        const counts = statusesByMonth.get(label);
+        return [
+          `${label}-01`,
+          counts?.active ?? 0,
+          counts?.atRisk ?? 0,
+          counts?.inactive ?? 0,
+        ];
+      });
+
+      await connection.execute('DELETE FROM analytics_hourly_rollups');
+      await connection.execute('DELETE FROM analytics_member_status_rollups');
+      await insertAnalyticsRows(
+        connection,
+        `INSERT INTO analytics_hourly_rollups
+           (month_start, hour_of_day, checkin_count, attended_days, average_checkins)`,
+        hourlyRollups,
+      );
+      await insertAnalyticsRows(
+        connection,
+        `INSERT INTO analytics_member_status_rollups
+           (month_start, active_count, at_risk_count, inactive_count)`,
+        statusRollups,
+      );
+      await connection.execute(
+        `INSERT INTO analytics_refresh_state (id, refreshed_at)
+         VALUES (1, CURRENT_TIMESTAMP)
+         ON DUPLICATE KEY UPDATE refreshed_at = VALUES(refreshed_at)`,
+      );
+      await connection.commit();
+    } catch (error) {
+      await connection.rollback();
+      throw error;
+    } finally {
+      connection.release();
+    }
+
+    return this.getAnalytics();
+  }
+
+  async listWorkouts(includeInactive = false): Promise<WorkoutCatalogItem[]> {
+    const [rows] = await this.pool.execute<RowDataPacket[]>(
+      `SELECT workout_key, label, sort_order, is_active
+       FROM workouts
+       ${includeInactive ? '' : 'WHERE is_active = 1'}
+       ORDER BY sort_order ASC, workout_key ASC`,
+    );
+    return rows.map((row) => ({
+      key: fromDbWorkoutKey(String(row.workout_key)),
+      label: String(row.label),
+      sortOrder: Number(row.sort_order),
+      isActive: Number(row.is_active) === 1,
+    }));
+  }
+
   async getAttendanceByDate(sessionDate: string): Promise<CheckInEntry[]> {
     const [rows] = await this.pool.execute<RowDataPacket[]>(
       `SELECT
@@ -381,6 +690,7 @@ export class MySqlPortalRepository implements PortalRepository {
         c.member_id,
         c.session_date,
         c.checked_in_at,
+        c.trainer_comment,
         c.ingress_gate,
         w.workout_key
       FROM attendance_checkins c
@@ -400,14 +710,20 @@ export class MySqlPortalRepository implements PortalRepository {
           memberId: String(r.member_id),
           sessionDate: formatDbDate(r.session_date),
           checkInTime: formatDbTime(r.checked_in_at),
+          trainerComment:
+            r.trainer_comment == null ? null : String(r.trainer_comment),
           ingressGate: 'Manual',
           workouts: emptyWorkouts(),
+          workoutKeys: [],
         };
         byId.set(id, entry);
       }
       if (r.workout_key) {
         const key = fromDbWorkoutKey(String(r.workout_key));
-        if (key) entry.workouts[key] = true;
+        entry.workoutKeys?.push(key);
+        if (Object.prototype.hasOwnProperty.call(entry.workouts, key)) {
+          entry.workouts[key] = true;
+        }
       }
     }
     return Array.from(byId.values());
@@ -467,17 +783,27 @@ export class MySqlPortalRepository implements PortalRepository {
     checkInId: string;
     workoutKey?: WorkoutKey;
     allDone?: boolean;
-    workouts?: Record<WorkoutKey, boolean>;
+    workouts?: Record<string, boolean>;
+    workoutKeys?: WorkoutKey[];
+    checkInTime?: string;
+    trainerComment?: string | null;
   }): Promise<CheckInEntry | null> {
     const numericId = Number(input.checkInId);
     if (!Number.isInteger(numericId) || numericId <= 0) return null;
+    const catalog = await this.listWorkouts(true);
+    const activeWorkoutKeys = catalog
+      .filter(({ isActive }) => isActive)
+      .map(({ key }) => key);
+    const selectedWorkoutKeys = input.workoutKeys
+      ? new Set(input.workoutKeys)
+      : null;
 
     const conn = await this.pool.getConnection();
     try {
       await conn.beginTransaction();
 
       const [existsRows] = await conn.execute<RowDataPacket[]>(
-        'SELECT id, member_id, session_date, checked_in_at, ingress_gate FROM attendance_checkins WHERE id = ? LIMIT 1',
+        'SELECT id, member_id, session_date, checked_in_at, trainer_comment, ingress_gate FROM attendance_checkins WHERE id = ? LIMIT 1',
         [numericId],
       );
       if (existsRows.length === 0) {
@@ -485,21 +811,52 @@ export class MySqlPortalRepository implements PortalRepository {
         return null;
       }
 
-      if (input.workouts) {
+      if (input.checkInTime !== undefined) {
         await conn.execute(
-          'DELETE FROM checkin_workouts WHERE checkin_id = ?',
-          [numericId],
+          "UPDATE attendance_checkins SET checked_in_at = CONCAT(DATE(checked_in_at), ' ', ?, ':00') WHERE id = ?",
+          [input.checkInTime, numericId],
         );
-        for (const key of ALLOWED_WORKOUT_KEYS) {
-          if (!input.workouts[key]) continue;
-          await conn.execute(
-            'INSERT INTO checkin_workouts (checkin_id, workout_key) VALUES (?, ?)',
-            [numericId, toDbWorkoutKey(key)],
-          );
+      }
+      if (input.trainerComment !== undefined) {
+        await conn.execute(
+          'UPDATE attendance_checkins SET trainer_comment = ? WHERE id = ?',
+          [input.trainerComment, numericId],
+        );
+      }
+
+      if (selectedWorkoutKeys) {
+        for (const key of activeWorkoutKeys) {
+          const dbKey = toDbWorkoutKey(key);
+          if (selectedWorkoutKeys.has(key)) {
+            await conn.execute(
+              'INSERT IGNORE INTO checkin_workouts (checkin_id, workout_key) VALUES (?, ?)',
+              [numericId, dbKey],
+            );
+          } else {
+            await conn.execute(
+              'DELETE FROM checkin_workouts WHERE checkin_id = ? AND workout_key = ?',
+              [numericId, dbKey],
+            );
+          }
+        }
+      } else if (input.workouts) {
+        for (const [key, selected] of Object.entries(input.workouts)) {
+          const dbKey = toDbWorkoutKey(key);
+          if (selected) {
+            await conn.execute(
+              'INSERT IGNORE INTO checkin_workouts (checkin_id, workout_key) VALUES (?, ?)',
+              [numericId, dbKey],
+            );
+          } else {
+            await conn.execute(
+              'DELETE FROM checkin_workouts WHERE checkin_id = ? AND workout_key = ?',
+              [numericId, dbKey],
+            );
+          }
         }
       } else if (typeof input.allDone === 'boolean') {
         if (input.allDone) {
-          for (const key of ALLOWED_WORKOUT_KEYS) {
+          for (const key of activeWorkoutKeys) {
             await conn.execute(
               'INSERT IGNORE INTO checkin_workouts (checkin_id, workout_key) VALUES (?, ?)',
               [numericId, toDbWorkoutKey(key)],
@@ -534,21 +891,43 @@ export class MySqlPortalRepository implements PortalRepository {
         'SELECT workout_key FROM checkin_workouts WHERE checkin_id = ?',
         [numericId],
       );
-      await conn.commit();
 
       const workouts = emptyWorkouts();
+      const workoutKeys: string[] = [];
       for (const t of tagRows) {
-        const mapped = fromDbWorkoutKey(String(t.workout_key));
-        if (mapped) workouts[mapped] = true;
+        const key = fromDbWorkoutKey(String(t.workout_key));
+        workoutKeys.push(key);
+        if (Object.prototype.hasOwnProperty.call(workouts, key)) {
+          workouts[key] = true;
+        }
       }
+      if (
+        selectedWorkoutKeys &&
+        activeWorkoutKeys.some(
+          (key) => selectedWorkoutKeys.has(key) !== workoutKeys.includes(key),
+        )
+      ) {
+        throw new Error(WORKOUT_CATALOG_MIGRATION_REQUIRED);
+      }
+      await conn.commit();
+
       const base = existsRows[0];
       return {
         id: String(base.id),
         memberId: String(base.member_id),
         sessionDate: formatDbDate(base.session_date),
-        checkInTime: formatDbTime(base.checked_in_at),
+        checkInTime: input.checkInTime
+          ? formatDbTime(input.checkInTime)
+          : formatDbTime(base.checked_in_at),
+        trainerComment:
+          input.trainerComment !== undefined
+            ? input.trainerComment
+            : base.trainer_comment == null
+              ? null
+              : String(base.trainer_comment),
         ingressGate: 'Manual',
         workouts,
+        workoutKeys,
       };
     } catch (err) {
       await conn.rollback();
@@ -568,7 +947,7 @@ export class MySqlPortalRepository implements PortalRepository {
     try {
       await conn.beginTransaction();
       const [rows] = await conn.execute<RowDataPacket[]>(
-        'SELECT id, member_id, session_date, checked_in_at, ingress_gate, credit_deducted FROM attendance_checkins WHERE id = ? LIMIT 1',
+        'SELECT id, member_id, session_date, checked_in_at, trainer_comment, ingress_gate, credit_deducted FROM attendance_checkins WHERE id = ? LIMIT 1',
         [numericId],
       );
       if (rows.length === 0) {
@@ -580,22 +959,29 @@ export class MySqlPortalRepository implements PortalRepository {
         'SELECT workout_key FROM checkin_workouts WHERE checkin_id = ?',
         [numericId],
       );
+      const workouts = emptyWorkouts();
+      const workoutKeys: string[] = [];
+      for (const t of tagRows) {
+        const key = fromDbWorkoutKey(String(t.workout_key));
+        workoutKeys.push(key);
+        if (Object.prototype.hasOwnProperty.call(workouts, key)) {
+          workouts[key] = true;
+        }
+      }
       await conn.execute('DELETE FROM attendance_checkins WHERE id = ?', [numericId]);
       await conn.commit();
 
-      const workouts = emptyWorkouts();
-      for (const t of tagRows) {
-        const mapped = fromDbWorkoutKey(String(t.workout_key));
-        if (mapped) workouts[mapped] = true;
-      }
       return {
         deleted: {
           id: String(base.id),
           memberId: String(base.member_id),
           sessionDate: formatDbDate(base.session_date),
           checkInTime: formatDbTime(base.checked_in_at),
+          trainerComment:
+            base.trainer_comment == null ? null : String(base.trainer_comment),
           ingressGate: 'Manual',
           workouts,
+          workoutKeys,
         },
       };
     } catch (err) {

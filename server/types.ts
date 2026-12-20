@@ -1,6 +1,12 @@
 export type MemberStatus = 'active' | 'at_risk' | 'inactive';
-export type WorkoutKey = 'agility' | 'flexibility' | 'core' | 'weightTraining';
-export type DbWorkoutKey = 'agility' | 'flexibility' | 'core' | 'weight_training';
+export type WorkoutKey = string;
+
+export interface WorkoutCatalogItem {
+  key: WorkoutKey;
+  label: string;
+  sortOrder: number;
+  isActive: boolean;
+}
 
 export interface CoachAccount {
   id: string;
@@ -31,8 +37,10 @@ export interface MemberDateWorkoutEntry {
   checkInId: string;
   sessionDate: string; // YYYY-MM-DD
   checkInTime: string;
+  trainerComment?: string | null;
   workoutClassName: string;
   workouts: Record<WorkoutKey, boolean>;
+  workoutKeys?: WorkoutKey[];
 }
 
 export interface MemberRecord {
@@ -56,8 +64,10 @@ export interface CheckInEntry {
   memberId: string;
   sessionDate: string; // YYYY-MM-DD
   checkInTime: string;
+  trainerComment?: string | null;
   ingressGate: string;
   workouts: Record<WorkoutKey, boolean>;
+  workoutKeys?: WorkoutKey[];
 }
 
 export interface OutreachDispatchBanner {
@@ -68,9 +78,57 @@ export interface OutreachDispatchBanner {
   messagePreview: string;
 }
 
+export interface AnalyticsHourlySeries {
+  month: string;
+  attendedDays: number;
+  averageCheckInsByHour: number[];
+}
+
+export interface MonthlyMemberStatusCounts {
+  month: string;
+  active: number;
+  atRisk: number;
+  inactive: number;
+}
+
+export interface AnalyticsSnapshot {
+  selectedMonth: string;
+  availableMonths: string[];
+  selectedMonthHourly: AnalyticsHourlySeries;
+  sixMonthHourly: AnalyticsHourlySeries[];
+  memberStatuses: MonthlyMemberStatusCounts[];
+  lastRefreshedAt: string | null;
+}
+
+export const MONTH_REGEX = /^\d{4}-(0[1-9]|1[0-2])$/;
+
+export function shiftMonthLabel(monthLabel: string, deltaMonths: number): string {
+  const [year, month] = monthLabel.split('-').map(Number);
+  const shifted = new Date(Date.UTC(year, month - 1 + deltaMonths, 1));
+  return `${shifted.getUTCFullYear()}-${String(
+    shifted.getUTCMonth() + 1,
+  ).padStart(2, '0')}`;
+}
+
+export function getLastCompletedMonthLabel(todayIso = getTodayIsoDate()): string {
+  return shiftMonthLabel(todayIso.slice(0, 7), -1);
+}
+
+export function getRecentCompletedMonthLabels(
+  count: number,
+  todayIso = getTodayIsoDate(),
+): string[] {
+  const latest = getLastCompletedMonthLabel(todayIso);
+  return Array.from({ length: count }, (_, index) =>
+    shiftMonthLabel(latest, index - count + 1),
+  );
+}
+
 export interface PortalRepository {
   readonly storageMode: 'mysql' | 'preview';
   getAuthStatus(): Promise<AuthStatusResponse>;
+  getAnalytics(selectedMonth?: string): Promise<AnalyticsSnapshot>;
+  refreshAnalytics(): Promise<AnalyticsSnapshot>;
   setupFirstCoach(input: {
     email: string;
     password: string;
@@ -89,6 +147,7 @@ export interface PortalRepository {
     sessions: number,
     coachId: string,
   ): Promise<MemberRecord | null>;
+  listWorkouts(includeInactive?: boolean): Promise<WorkoutCatalogItem[]>;
   getAttendanceByDate(sessionDate: string): Promise<CheckInEntry[]>;
   batchCheckIn(input: {
     sessionDate: string;
@@ -100,7 +159,10 @@ export interface PortalRepository {
     checkInId: string;
     workoutKey?: WorkoutKey;
     allDone?: boolean;
-    workouts?: Record<WorkoutKey, boolean>;
+    workouts?: Record<string, boolean>;
+    workoutKeys?: WorkoutKey[];
+    checkInTime?: string;
+    trainerComment?: string | null;
   }): Promise<CheckInEntry | null>;
   deleteCheckIn(checkInId: string): Promise<{ deleted: CheckInEntry } | null>;
   getOutreachMeta(): Promise<{
@@ -117,32 +179,17 @@ export interface PortalRepository {
 }
 
 export const DATE_REGEX = /^\d{4}-\d{2}-\d{2}$/;
+export const WORKOUT_CATALOG_MIGRATION_REQUIRED =
+  'WORKOUT_CATALOG_MIGRATION_REQUIRED';
 
-export const ALLOWED_WORKOUT_KEYS: WorkoutKey[] = [
-  'agility',
-  'flexibility',
-  'core',
-  'weightTraining',
-];
-
-
-export function toDbWorkoutKey(key: WorkoutKey): DbWorkoutKey {
-  return key === 'weightTraining' ? 'weight_training' : key;
+export function toDbWorkoutKey(key: WorkoutKey): string {
+  return key.replace(/[A-Z]/g, (letter) => `_${letter.toLowerCase()}`);
 }
 
-export function fromDbWorkoutKey(key: string): WorkoutKey | null {
-  switch (key) {
-    case 'agility':
-      return 'agility';
-    case 'flexibility':
-      return 'flexibility';
-    case 'core':
-      return 'core';
-    case 'weight_training':
-      return 'weightTraining';
-    default:
-      return null;
-  }
+export function fromDbWorkoutKey(key: string): WorkoutKey {
+  return key.replace(/_([a-z0-9])/g, (_match, letter: string) =>
+    letter.toUpperCase(),
+  );
 }
 
 export function getTodayIsoDate(): string {
